@@ -48,7 +48,7 @@ def _shift_sample_pair(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     if dy == 0 and dx == 0:
         return inp, target, valid
-    _, _, h, w = inp.shape
+    _, channels, h, w = inp.shape
     out_inp = torch.zeros_like(inp)
     out_tgt = torch.zeros_like(target)
     out_val = torch.zeros_like(valid)
@@ -64,6 +64,9 @@ def _shift_sample_pair(
     dst_x1 = min(w, w + dx)
 
     out_inp[:, :, dst_y0:dst_y1, dst_x0:dst_x1] = inp[:, :, src_y0:src_y1, src_x0:src_x1]
+    if channels >= 42:
+        # Preserve continuous lat/lon coordinate grid instead of zero-padding shifted borders
+        out_inp[:, 40:42] = inp[:, 40:42]
     out_tgt[:, :, dst_y0:dst_y1, dst_x0:dst_x1] = target[:, :, src_y0:src_y1, src_x0:src_x1]
     out_val[:, :, dst_y0:dst_y1, dst_x0:dst_x1] = valid[:, :, src_y0:src_y1, src_x0:src_x1]
     return out_inp, out_tgt, out_val
@@ -111,8 +114,11 @@ def augment_training_batch(
         refl = refl + torch.randn_like(refl) * noise_std
     x[:, :, 0:20] = torch.where(vmask, refl, torch.zeros_like(refl))
 
-    # 3. Random level dropout or local 8x8 swath cutout
+    # 3. Random level dropout or local spatial block cutout (supports multi-block & variable size)
     cutout_prob = float(getattr(config, "augment_cutout_prob", 0.20))
+    cutout_blocks_max = max(1, int(getattr(config, "augment_cutout_blocks_max", 1)))
+    cutout_min_size = max(1, int(getattr(config, "augment_cutout_min_size", 8)))
+    cutout_max_size = max(cutout_min_size, int(getattr(config, "augment_cutout_max_size", 8)))
     if cutout_prob > 0:
         for b in range(batch):
             if torch.rand((), device=device).item() < cutout_prob:
@@ -126,13 +132,35 @@ def augment_training_batch(
                         x[b, :, 20 + lvl] = 0.0
                         x[b, :, 30 + lvl] = 0.0
                 else:
-                    # Mask a local 8x8 spatial block in one input frame
-                    step_idx = int(torch.randint(0, steps, (), device=device).item())
-                    bh = min(8, height)
-                    bw = min(8, width)
-                    ry = int(torch.randint(0, max(height - bh + 1, 1), (), device=device).item())
-                    rx = int(torch.randint(0, max(width - bw + 1, 1), (), device=device).item())
-                    x[b, step_idx, 0:40, ry:ry + bh, rx:rx + bw] = 0.0
+                    # Mask one or more local spatial blocks in random input frames
+                    n_blocks = (
+                        int(torch.randint(1, cutout_blocks_max + 1, (), device=device).item())
+                        if cutout_blocks_max > 1 else 1
+                    )
+                    for _ in range(n_blocks):
+                        step_idx = int(torch.randint(0, steps, (), device=device).item())
+                        bh = min(
+                            int(torch.randint(cutout_min_size, cutout_max_size + 1, (), device=device).item())
+                            if cutout_max_size > cutout_min_size else cutout_min_size,
+                            height,
+                        )
+                        bw = min(
+                            int(torch.randint(cutout_min_size, cutout_max_size + 1, (), device=device).item())
+                            if cutout_max_size > cutout_min_size else cutout_min_size,
+                            width,
+                        )
+                        ry = int(torch.randint(0, max(height - bh + 1, 1), (), device=device).item())
+                        rx = int(torch.randint(0, max(width - bw + 1, 1), (), device=device).item())
+                        x[b, step_idx, 0:40, ry:ry + bh, rx:rx + bw] = 0.0
+
+    # 3b. Optional whole-frame drop of oldest frame (t-2) to improve near/uncovered generalization
+    frame_drop_prob = float(getattr(config, "augment_frame_drop_prob", 0.0))
+    if frame_drop_prob > 0 and steps > 1:
+        for b in range(batch):
+            if torch.rand((), device=device).item() < frame_drop_prob:
+                x[b, 0, 0:40] = 0.0
+                if x.shape[2] > 42:
+                    x[b, 0, 42] = 0.0
 
     # 4. Small synchronous spatial shift (zero-pad & mask shifted-in border y_valid=0)
     shift_max = int(getattr(config, "augment_shift_max_px", 3))

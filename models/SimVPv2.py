@@ -171,6 +171,20 @@ class SimVPv2(PrecipitationModel):
         self.physics_features = bool(config.simvpv2_physics_features)
         self.flow_skip = bool(config.simvpv2_flow_skip)
         self.flow_max_displacement = float(config.simvpv2_flow_max_displacement)
+        flow_caps = getattr(config, "simvpv2_flow_max_displacement_by_lead", None)
+        if flow_caps is not None:
+            if len(flow_caps) != self.forecast_leads:
+                raise ValueError("simvpv2_flow_max_displacement_by_lead length must equal forecast_leads")
+            self.flow_max_displacement_by_lead: tuple[float, ...] | None = tuple(float(v) for v in flow_caps)
+            self.register_buffer(
+                "flow_max_displacement_leads",
+                torch.tensor(self.flow_max_displacement_by_lead, dtype=torch.float32).view(1, self.forecast_leads, 1, 1, 1),
+                persistent=False,
+            )
+        else:
+            self.flow_max_displacement_by_lead = None
+            self.flow_max_displacement_leads = None
+        self.skip_dropout_p = float(getattr(config, "simvpv2_skip_dropout", 0.0))
         self.lead_embedding_enabled = bool(config.simvpv2_lead_embedding)
         enc_in_channels = self.input_channels + (7 if self.physics_features else 0)
 
@@ -206,26 +220,33 @@ class SimVPv2(PrecipitationModel):
             )
             nn.init.zeros_(self.flow_predictor[-1].weight)
             nn.init.zeros_(self.flow_predictor[-1].bias)
-            self.skip_merge = nn.Sequential(
+            skip_merge_layers: list[nn.Module] = [
                 nn.Conv2d(spatial * 2, spatial, 3, padding=1),
                 _make_norm(spatial, self.use_groupnorm),
                 nn.SiLU(),
-            )
+            ]
+            if self.skip_dropout_p > 0:
+                skip_merge_layers.append(nn.Dropout2d(self.skip_dropout_p))
+            self.skip_merge = nn.Sequential(*skip_merge_layers)
             if stages >= 4:
                 self.mid_skip_fusion = nn.Conv2d(
                     self.input_steps * spatial, self.forecast_leads * spatial, 1, bias=False
                 )
-                self.mid_skip_merge = nn.Sequential(
+                mid_skip_merge_layers: list[nn.Module] = [
                     nn.Conv2d(spatial * 2, spatial, 3, padding=1),
                     _make_norm(spatial, self.use_groupnorm),
                     nn.SiLU(),
-                )
+                ]
+                if self.skip_dropout_p > 0:
+                    mid_skip_merge_layers.append(nn.Dropout2d(self.skip_dropout_p))
+                self.mid_skip_merge = nn.Sequential(*mid_skip_merge_layers)
         if self.lead_embedding_enabled:
             self.lead_scale = nn.Parameter(torch.zeros(stages, self.forecast_leads, spatial, 1, 1))
             self.lead_shift = nn.Parameter(torch.zeros(stages, self.forecast_leads, spatial, 1, 1))
         self.decoder = nn.ModuleList(
             SpatialBlock(spatial, spatial, use_groupnorm=self.use_groupnorm) for _ in range(stages)
         )
+        self.decoder_dropout = nn.Dropout2d(self.skip_dropout_p) if self.skip_dropout_p > 0 else nn.Identity()
         self.upsample = list(reversed(downsample))
 
     def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -267,7 +288,14 @@ class SimVPv2(PrecipitationModel):
         decoded = feature.reshape(batch * self.forecast_leads, *latent_shape) if self.multi_lead else feature
         predicted_flow = None
         if self.flow_skip:
-            predicted_flow = self.flow_max_displacement * torch.tanh(self.flow_predictor(decoded))
+            raw_flow = torch.tanh(self.flow_predictor(decoded))
+            if self.flow_max_displacement_leads is not None and self.multi_lead:
+                caps = self.flow_max_displacement_leads.to(device=raw_flow.device, dtype=raw_flow.dtype)
+                predicted_flow = (
+                    raw_flow.reshape(batch, self.forecast_leads, 2, *raw_flow.shape[-2:]) * caps
+                ).reshape_as(raw_flow)
+            else:
+                predicted_flow = self.flow_max_displacement * raw_flow
             skip = _warp_feature(skip, predicted_flow)
             if skip_mid is not None:
                 skip_mid = _warp_feature(skip_mid, predicted_flow * 0.5)
@@ -288,6 +316,7 @@ class SimVPv2(PrecipitationModel):
                 planes = decoded.reshape(batch, self.forecast_leads, *decoded.shape[1:])
                 planes = planes * (1.0 + self.lead_scale[stage]) + self.lead_shift[stage]
                 decoded = planes.reshape(batch * self.forecast_leads, *decoded.shape[1:])
+        decoded = self.decoder_dropout(decoded)
         if self.multi_lead:
             decoded = decoded.reshape(batch, self.forecast_leads, *decoded.shape[1:])
         outputs = self._forecast_outputs(x, decoded, feature)

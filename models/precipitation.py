@@ -28,6 +28,8 @@ class PrecipitationModel(nn.Module):
         self.patch_blend_min_weight = config.patch_blend_min_weight
         self.patch_blend_coverage_boost = float(config.patch_blend_coverage_boost)
         self.exceedance_coupled_amount = bool(config.exceedance_coupled_amount)
+        self.exceedance_detach_coupling = bool(getattr(config, "exceedance_detach_coupling", False))
+        self.exceedance_residual_dropout_p = float(getattr(config, "exceedance_residual_dropout", 0.0))
         self.exceedance_thresholds = tuple(float(v) for v in config.exceedance_thresholds_mm_h)
         if self.output_targets != self.forecast_leads * self.target_levels:
             raise ValueError("output_targets must equal forecast_leads × target_levels")
@@ -42,6 +44,10 @@ class PrecipitationModel(nn.Module):
         if self.exceedance_coupled_amount:
             if self.exceedance_head is None:
                 raise ValueError("exceedance_coupled_amount requires exceedance_head_enabled=True")
+            self.exceedance_residual_dropout = (
+                nn.Dropout2d(self.exceedance_residual_dropout_p)
+                if self.exceedance_residual_dropout_p > 0 else nn.Identity()
+            )
             self.exceedance_amount_residual = nn.Conv2d(decoded_channels + 3, self.output_targets, 1)
             nn.init.normal_(self.exceedance_amount_residual.weight, mean=0.0, std=0.02)
             nn.init.zeros_(self.exceedance_amount_residual.bias)
@@ -130,13 +136,20 @@ class PrecipitationModel(nn.Module):
         if self.exceedance_head is not None:
             exceedance = project(self.exceedance_head).reshape(*shape[:3], 3, *shape[-2:])
             if self.exceedance_coupled_amount:
-                exceed_probs = exceedance.sigmoid()
+                exceed_source = exceedance.detach() if self.exceedance_detach_coupling else exceedance
+                exceed_probs = exceed_source.sigmoid()
                 if decoded.ndim == 5:
                     exceed_feat = exceed_probs.reshape(x.shape[0], self.forecast_leads, 3 * self.target_levels, *x.shape[-2:])
                     coupled = torch.cat((decoded, exceed_feat), dim=2)
+                    if self.exceedance_residual_dropout_p > 0:
+                        b_sz, l_sz, c_sz, h_sz, w_sz = coupled.shape
+                        coupled = self.exceedance_residual_dropout(
+                            coupled.reshape(b_sz * l_sz, c_sz, h_sz, w_sz)
+                        ).reshape(b_sz, l_sz, c_sz, h_sz, w_sz)
                 else:
                     exceed_feat = exceed_probs.mean(dim=(1, 2))
                     coupled = torch.cat((decoded, exceed_feat), dim=1)
+                    coupled = self.exceedance_residual_dropout(coupled)
                 raw_delta = project(self.exceedance_amount_residual, coupled)
                 strong_gate = exceed_probs.max(dim=3).values.reshape(x.shape[0], self.output_targets, *x.shape[-2:])
                 scale = F.softplus(self.exceedance_residual_scale).view(1, self.output_targets, 1, 1)

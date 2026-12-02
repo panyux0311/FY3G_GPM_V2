@@ -59,6 +59,8 @@ def build_dataloader(dataset: FY3G3HDataset, config: ProjectConfig, train: bool)
             low_coverage_threshold=config.train.sampler_low_coverage_threshold,
             low_rain_threshold=config.train.sampler_low_rain_threshold,
             heavy_rain_threshold=config.train.sampler_heavy_rain_threshold,
+            heavy_rain_area_threshold=config.train.sampler_heavy_rain_area_threshold,
+            heavy_rain_min_fraction=config.train.sampler_heavy_rain_min_fraction,
             disable_tqdm=disable_tqdm,
         )
         oversample_factor = int(config.train.sampler_heavy_rain_oversample)

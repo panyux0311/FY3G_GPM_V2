@@ -45,9 +45,13 @@ class ModelConfig:
     simvpv2_physics_features: bool = False
     simvpv2_flow_skip: bool = False
     simvpv2_flow_max_displacement: float = 16.0
+    simvpv2_flow_max_displacement_by_lead: list[float] | None = None
+    simvpv2_skip_dropout: float = 0.0
     simvpv2_lead_embedding: bool = False
     exceedance_head_enabled: bool = False
     exceedance_coupled_amount: bool = False
+    exceedance_detach_coupling: bool = False
+    exceedance_residual_dropout: float = 0.0
     exceedance_thresholds_mm_h: list[float] = field(default_factory=lambda: [5.0, 10.0, 20.0])
     rain_gate_mode: str = "hard"
     rain_gate_ramp_width: float = 0.15
@@ -131,6 +135,8 @@ class TrainConfig:
     v5_ssim_window: int = 7
     v5_strong_weight: float = 0.30
     v5_strong_fss_share: float = 0.3333333333
+    v5_flow_tv_weight: float = 0.0
+    v5_flow_mag_weight: float = 0.0
     lr_schedule_unit: str = "epoch"
     ema_warmup: bool = False
     weight_decay_exclude_norm_bias: bool = False
@@ -139,11 +145,17 @@ class TrainConfig:
     augment_reflectivity_noise_std: float = 0.05
     augment_reflectivity_scale_jitter: float = 0.04
     augment_cutout_prob: float = 0.20
+    augment_cutout_blocks_max: int = 1
+    augment_cutout_min_size: int = 8
+    augment_cutout_max_size: int = 8
+    augment_frame_drop_prob: float = 0.0
     augment_shift_max_px: int = 3
     sampler_mode: str = "legacy"
     sampler_low_coverage_threshold: float = 0.02
     sampler_low_rain_threshold: float = 1.0
     sampler_heavy_rain_threshold: float = 2.0
+    sampler_heavy_rain_area_threshold: float = 2.0
+    sampler_heavy_rain_min_fraction: float = 0.0
     sampler_heavy_rain_oversample: int = 1
     selection_score_mode: str = "csi"
     selection_composite_weights: list[float] = field(default_factory=lambda: [0.40, 0.35, 0.25])
@@ -198,6 +210,16 @@ class ProjectConfig:
             raise ValueError("simvpv2_flow_skip requires simvpv2_multi_lead=true")
         if not isfinite(self.model.simvpv2_flow_max_displacement) or self.model.simvpv2_flow_max_displacement <= 0:
             raise ValueError("simvpv2_flow_max_displacement must be finite and positive")
+        flow_caps = self.model.simvpv2_flow_max_displacement_by_lead
+        if flow_caps is not None and (
+            len(flow_caps) != self.model.forecast_leads
+            or any(not isfinite(v) or v <= 0 for v in flow_caps)
+        ):
+            raise ValueError("simvpv2_flow_max_displacement_by_lead must contain one positive finite cap per forecast lead")
+        if not isfinite(self.model.simvpv2_skip_dropout) or not 0.0 <= self.model.simvpv2_skip_dropout < 1.0:
+            raise ValueError("simvpv2_skip_dropout must lie in [0, 1)")
+        if not isfinite(self.model.exceedance_residual_dropout) or not 0.0 <= self.model.exceedance_residual_dropout < 1.0:
+            raise ValueError("exceedance_residual_dropout must lie in [0, 1)")
         if self.model.exceedance_coupled_amount and not self.model.exceedance_head_enabled:
             raise ValueError("exceedance_coupled_amount requires exceedance_head_enabled=true")
         if (
@@ -259,10 +281,24 @@ class ProjectConfig:
             raise ValueError("v5_strong_fss_share must lie in [0, 1]")
         if self.train.v5_ssim_window < 3 or self.train.v5_ssim_window % 2 == 0:
             raise ValueError("v5_ssim_window must be an odd integer >= 3")
+        if not isfinite(self.train.v5_flow_tv_weight) or self.train.v5_flow_tv_weight < 0:
+            raise ValueError("v5_flow_tv_weight must be finite and nonnegative")
+        if not isfinite(self.train.v5_flow_mag_weight) or self.train.v5_flow_mag_weight < 0:
+            raise ValueError("v5_flow_mag_weight must be finite and nonnegative")
+        if self.train.augment_cutout_blocks_max < 1:
+            raise ValueError("augment_cutout_blocks_max must be >= 1")
+        if not (1 <= self.train.augment_cutout_min_size <= self.train.augment_cutout_max_size <= PATCH_SIZE):
+            raise ValueError("augment cutout size bounds must satisfy 1 <= min <= max <= PATCH_SIZE")
+        if not isfinite(self.train.augment_frame_drop_prob) or not 0.0 <= self.train.augment_frame_drop_prob <= 1.0:
+            raise ValueError("augment_frame_drop_prob must lie in [0, 1]")
         if self.train.lr_schedule_unit not in ("epoch", "step"):
             raise ValueError("lr_schedule_unit must be epoch or step")
         if self.train.sampler_mode not in ("legacy", "stratified_v5"):
             raise ValueError("sampler_mode must be legacy or stratified_v5")
+        if not isfinite(self.train.sampler_heavy_rain_area_threshold) or self.train.sampler_heavy_rain_area_threshold < 0:
+            raise ValueError("sampler_heavy_rain_area_threshold must be finite and nonnegative")
+        if not isfinite(self.train.sampler_heavy_rain_min_fraction) or not 0.0 <= self.train.sampler_heavy_rain_min_fraction <= 1.0:
+            raise ValueError("sampler_heavy_rain_min_fraction must lie in [0, 1]")
         if self.train.sampler_heavy_rain_oversample < 1:
             raise ValueError("sampler_heavy_rain_oversample must be >= 1")
         if self.train.selection_score_mode not in ("csi", "composite_v5"):

@@ -284,6 +284,9 @@ class V5PrecipitationLoss(nn.Module):
         exceedance_positive_weight_cap: float = 15.0,
         lead_weights: tuple[float, ...] = (0.85, 1.0, 1.15),
         zone_loss_weights: tuple[float, ...] = (1.0, 0.7, 0.05),
+        flow_tv_weight: float = 0.0,
+        flow_mag_weight: float = 0.0,
+        flow_norm_scale: float | tuple[float, ...] = 16.0,
     ) -> None:
         super().__init__()
         self.transform = StrongRainTargetTransform(statistics, enabled=True)
@@ -337,6 +340,13 @@ class V5PrecipitationLoss(nn.Module):
         self.ssim_window = int(ssim_window)
         self.strong_weight = float(strong_weight)
         self.strong_fss_share = float(strong_fss_share)
+        self.flow_tv_weight = float(flow_tv_weight)
+        self.flow_mag_weight = float(flow_mag_weight)
+        if isinstance(flow_norm_scale, (tuple, list)):
+            scale_tensor = torch.as_tensor(flow_norm_scale, dtype=torch.float32).clamp_min(1e-6).view(1, -1, 1, 1, 1)
+        else:
+            scale_tensor = torch.tensor([float(flow_norm_scale)], dtype=torch.float32).clamp_min(1e-6).view(1, 1, 1, 1, 1)
+        self.register_buffer("flow_norm_scale", scale_tensor)
         # Keep attribute for trainer compatibility when hard-negative ramp is inspected
         self.hard_negative_weight = 0.0
 
@@ -500,6 +510,35 @@ class V5PrecipitationLoss(nn.Module):
         weight = weight * (1.0 + (target / self.transform.q90.view(1, -1, 1, 1)).square()).clamp_max(self.power_cap)
         return torch.where(active, weight.clamp(0.1, 10.0), torch.zeros_like(weight)), active
 
+    def _flow_regularization(
+        self,
+        predicted_flow: torch.Tensor | None,
+        has_valid: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if predicted_flow is None or (self.flow_tv_weight <= 0.0 and self.flow_mag_weight <= 0.0):
+            zero = has_valid.new_zeros((), dtype=torch.float32)
+            return zero, zero
+        flow = predicted_flow.float()
+        if flow.ndim == 5:
+            scale = self.flow_norm_scale.to(device=flow.device, dtype=flow.dtype)
+            if scale.shape[1] not in (1, flow.shape[1]):
+                scale = scale.mean(dim=1, keepdim=True)
+        else:
+            scale = self.flow_norm_scale.mean().to(device=flow.device, dtype=flow.dtype)
+        flow_norm = flow / scale
+        dx = (
+            (flow_norm[..., :, 1:] - flow_norm[..., :, :-1]).abs().mean()
+            if flow_norm.shape[-1] > 1 else flow_norm.sum() * 0
+        )
+        dy = (
+            (flow_norm[..., 1:, :] - flow_norm[..., :-1, :]).abs().mean()
+            if flow_norm.shape[-2] > 1 else flow_norm.sum() * 0
+        )
+        tv = dx + dy
+        mag = flow_norm.square().mean()
+        gate = has_valid.to(flow_norm.dtype)
+        return tv * gate, mag * gate
+
     def forward(self, outputs: dict[str, torch.Tensor], target: torch.Tensor, valid: torch.Tensor) -> dict[str, torch.Tensor]:
         logits = self._flat(outputs["occurrence_logits"])
         normalized = self._flat(outputs["amount_normalized"])
@@ -566,11 +605,16 @@ class V5PrecipitationLoss(nn.Module):
         strong_fss = torch.stack(strong_fss_terms).mean()
         strong_loss = (1.0 - self.strong_fss_share) * exceed_bce + self.strong_fss_share * strong_fss
 
+        # 5. Optional optical-flow spatial smoothness (TV) and magnitude regularization
+        flow_tv, flow_mag = self._flow_regularization(outputs.get("predicted_flow"), valid.any())
+        flow_reg = self.flow_tv_weight * flow_tv + self.flow_mag_weight * flow_mag
+
         total = (
             self.occ_weight * occ_loss
             + self.reg_weight * reg_loss
             + self.ssim_weight * ssim_loss
             + self.strong_weight * strong_loss
+            + flow_reg
         )
         return {
             "loss": total,
@@ -578,6 +622,9 @@ class V5PrecipitationLoss(nn.Module):
             "amount_loss": reg_loss,
             "ssim_loss": ssim_loss,
             "strong_loss": strong_loss,
+            "flow_tv_loss": flow_tv,
+            "flow_mag_loss": flow_mag,
+            "flow_reg_loss": flow_reg,
             "focal_loss": focal_loss,
             "soft_csi_loss": csi_loss,
             "rain_amount_loss": rain_amount,
@@ -599,6 +646,16 @@ def build_loss(
         thresholds = tuple(
             getattr(model_config, "exceedance_thresholds_mm_h", (2.0, 5.0, 10.0))
             if model_config is not None else (2.0, 5.0, 10.0)
+        )
+        flow_caps = (
+            getattr(model_config, "simvpv2_flow_max_displacement_by_lead", None)
+            if model_config is not None else None
+        )
+        flow_scale: float | tuple[float, ...] = (
+            tuple(float(v) for v in flow_caps)
+            if flow_caps is not None
+            else float(getattr(model_config, "simvpv2_flow_max_displacement", 16.0))
+            if model_config is not None else 16.0
         )
         return V5PrecipitationLoss(
             statistics,
@@ -623,6 +680,9 @@ def build_loss(
             exceedance_positive_weight_cap=config.exceedance_positive_weight_cap,
             lead_weights=tuple(config.lead_weights),
             zone_loss_weights=tuple(config.zone_loss_weights),
+            flow_tv_weight=float(getattr(config, "v5_flow_tv_weight", 0.0)),
+            flow_mag_weight=float(getattr(config, "v5_flow_mag_weight", 0.0)),
+            flow_norm_scale=flow_scale,
         )
     return ThreeHourStrongRainLoss(
         statistics, rain_threshold=config.rain_threshold_mm_h,

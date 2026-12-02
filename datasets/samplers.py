@@ -75,13 +75,16 @@ def classify_stratified_patches(
     low_coverage_threshold: float = 0.02,
     low_rain_threshold: float = 1.0,
     heavy_rain_threshold: float = 2.0,
+    heavy_rain_area_threshold: float = 2.0,
+    heavy_rain_min_fraction: float = 0.0,
     disable_tqdm: bool = False,
 ) -> tuple[set[int], set[int]]:
     """Training-only stratified scan identifying:
     1. low_value_background: negligible radar coverage (< low_coverage_threshold across all 3 frames)
        AND no moderate/heavy target rain (>= low_rain_threshold).
     2. observable_heavy_rain: meaningful radar coverage (>= low_coverage_threshold)
-       AND valid target rain >= heavy_rain_threshold in the patch.
+       AND valid target rain >= heavy_rain_threshold in the patch
+       (optionally also requiring >= heavy_rain_min_fraction of valid pixels >= heavy_rain_area_threshold).
     """
     if dataset.split != "train":
         raise ValueError("Stratified sampling is allowed only on the training split")
@@ -114,7 +117,11 @@ def classify_stratified_patches(
                         background.add(index)
                 else:
                     if peak >= heavy_rain_threshold:
-                        heavy_covered.add(index)
+                        if (
+                            heavy_rain_min_fraction <= 0.0
+                            or float(np.mean(observed >= heavy_rain_area_threshold)) >= heavy_rain_min_fraction
+                        ):
+                            heavy_covered.add(index)
         finally:
             if hasattr(amount, "_mmap") and amount._mmap is not None:
                 amount._mmap.close()
