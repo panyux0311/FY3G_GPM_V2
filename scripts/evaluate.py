@@ -15,10 +15,10 @@ sys.path.insert(0, str(ROOT))
 
 from datasets.gpm_dataset import FY3G3HDataset
 from models import build_model
-from metrics.gpm_metrics import selection_summary
+from metrics.gpm_metrics import compute_selection_score, selection_summary
 from schema import validate_dataset_contract
 from trainers.checkpoint import load_checkpoint, validate_checkpoint_architecture, validate_checkpoint_dataset
-from trainers.evaluation import evaluate_with_fixed_thresholds, tune_zone_thresholds
+from trainers.evaluation import _resolve_eval_amp, evaluate_with_fixed_thresholds, tune_zone_thresholds
 from utils.config import load_config
 
 
@@ -66,6 +66,7 @@ def main() -> None:
 
     dataset = FY3G3HDataset(data_root, args.split)
 
+    amp_enabled, amp_dtype = _resolve_eval_amp(device, config)
     if args.tune_thresholds:
         metrics, selected_thresholds = tune_zone_thresholds(
             model, dataset, mean, std, device, config
@@ -79,10 +80,20 @@ def main() -> None:
             device=device,
             thresholds=frozen_thresholds,
             microbatch_size=config.train.microbatch_size,
+            num_workers=int(getattr(config.train, "eval_num_workers", 0)),
+            amp_enabled=amp_enabled,
+            amp_dtype=amp_dtype,
         )
 
+    selected = selection_summary(metrics, config.train.primary_selection_domain)
+    selected["selection_score"] = compute_selection_score(
+        selected,
+        mode=config.train.selection_score_mode,
+        weights=config.train.selection_composite_weights,
+    )
     metrics["selection_domain"] = config.train.primary_selection_domain
-    metrics["selection_summary"] = selection_summary(metrics, config.train.primary_selection_domain)
+    metrics["selection_score_mode"] = config.train.selection_score_mode
+    metrics["selection_summary"] = selected
     print(json.dumps({key: metrics[key] for key in (
         "summary", "observable_summary", "pooled_summary", "direct_summary", "selection_domain", "selection_summary",
     )}, ensure_ascii=False, indent=2))

@@ -16,6 +16,30 @@ def selection_summary(metrics: dict[str, Any], domain: str) -> dict[str, Any]:
     return metrics[keys[domain]]
 
 
+def compute_selection_score(
+    summary: dict[str, Any],
+    mode: str = "csi",
+    weights: tuple[float, ...] | list[float] = (0.40, 0.35, 0.25),
+) -> float:
+    """Compute scalar model-selection score from a domain summary."""
+    if mode == "csi":
+        return float(summary.get("csi", float("nan")))
+    if mode == "composite_v5":
+        by_thr = summary.get("csi_by_threshold") or {}
+        keys = ("0.1", "2", "5")
+        num = 0.0
+        den = 0.0
+        for key, weight in zip(keys, weights):
+            val = by_thr.get(key, float("nan"))
+            if val is not None and np.isfinite(float(val)) and float(weight) > 0:
+                num += float(weight) * float(val)
+                den += float(weight)
+        if den > 0:
+            return float(num / den)
+        return float(summary.get("csi", float("nan")))
+    raise ValueError(f"Unsupported selection_score_mode: {mode}")
+
+
 def _macro_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
     result = {}
     for key in ("csi", "pod", "far", "mae_mm_h", "rmse_mm_h", "cc"):
@@ -31,9 +55,18 @@ def _macro_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 class GridMetrics:
-    def __init__(self, thresholds: np.ndarray, leads: int = 3, targets: int = 1, *, rain_gate_mode: str = "hard") -> None:
+    def __init__(
+        self,
+        thresholds: np.ndarray,
+        leads: int = 3,
+        targets: int = 1,
+        *,
+        rain_gate_mode: str = "hard",
+        rain_gate_ramp_width: float = 0.15,
+    ) -> None:
         self.thresholds = np.asarray(thresholds, float).reshape(leads, targets, 3)
         self.rain_gate_mode = rain_gate_mode
+        self.rain_gate_ramp_width = float(rain_gate_ramp_width)
         self.leads, self.targets = leads, targets
         self.tp = np.zeros((leads, targets, 3), np.int64)
         self.fp = np.zeros_like(self.tp)
@@ -63,7 +96,7 @@ class GridMetrics:
             for target_index in range(self.targets):
                 threshold_map = self.thresholds[lead, target_index][zone]
                 rate = gate_rain_numpy(probability[lead, target_index], amount[lead, target_index],
-                                       threshold_map, self.rain_gate_mode)
+                                       threshold_map, self.rain_gate_mode, self.rain_gate_ramp_width)
                 for zone_index in range(3):
                     mask = np.asarray(valid[lead, target_index], bool) & (zone == zone_index)
                     truth = np.asarray(target[lead, target_index] >= 0.1, bool)

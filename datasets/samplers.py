@@ -69,8 +69,62 @@ def find_dry_uncovered_patches(dataset: FY3G3HDataset, rain_threshold: float = 0
     return background
 
 
+def classify_stratified_patches(
+    dataset: FY3G3HDataset,
+    *,
+    low_coverage_threshold: float = 0.02,
+    low_rain_threshold: float = 1.0,
+    heavy_rain_threshold: float = 2.0,
+    disable_tqdm: bool = False,
+) -> tuple[set[int], set[int]]:
+    """Training-only stratified scan identifying:
+    1. low_value_background: negligible radar coverage (< low_coverage_threshold across all 3 frames)
+       AND no moderate/heavy target rain (>= low_rain_threshold).
+    2. observable_heavy_rain: meaningful radar coverage (>= low_coverage_threshold)
+       AND valid target rain >= heavy_rain_threshold in the patch.
+    """
+    if dataset.split != "train":
+        raise ValueError("Stratified sampling is allowed only on the training split")
+    by_shard: dict[int, list[tuple[int, int, bool]]] = defaultdict(list)
+    for index in range(len(dataset)):
+        meta = dataset.metadata(index)
+        fraction = np.asarray(meta.get("input_valid_fraction", [np.nan]), dtype=float)
+        if fraction.size == 3 and np.isfinite(fraction).all():
+            is_low_cov = bool(np.max(fraction) < low_coverage_threshold)
+        else:
+            # Fall back conservatively when metadata lacks input_valid_fraction
+            is_low_cov = False
+        shard, local = dataset.index[index]
+        by_shard[shard].append((index, local, is_low_cov))
+
+    background: set[int] = set()
+    heavy_covered: set[int] = set()
+    for shard, rows in tqdm(by_shard.items(), desc="Stratify train patches", leave=False, disable=disable_tqdm):
+        amount = np.load(dataset.shards[shard] / "y_amount.npy", mmap_mode="r")
+        valid = np.load(dataset.shards[shard] / "y_valid.npy", mmap_mode="r")
+        try:
+            for index, local, is_low_cov in rows:
+                mask = np.asarray(valid[local], bool)
+                observed = np.asarray(amount[local])[mask]
+                if not observed.size or not np.isfinite(observed).all():
+                    continue
+                peak = float(observed.max())
+                if is_low_cov:
+                    if peak < low_rain_threshold:
+                        background.add(index)
+                else:
+                    if peak >= heavy_rain_threshold:
+                        heavy_covered.add(index)
+        finally:
+            if hasattr(amount, "_mmap") and amount._mmap is not None:
+                amount._mmap.close()
+            if hasattr(valid, "_mmap") and valid._mmap is not None:
+                valid._mmap.close()
+    return background, heavy_covered
+
+
 class ForecastTimeRoundRobinBatchSampler(Sampler[list[int]]):
-    """Visit selected patches once, preserving covered/rainy patches in every epoch."""
+    """Visit selected patches per epoch, preserving covered/rainy patches and optionally oversampling heavy rain."""
 
     def __init__(
         self,
@@ -80,6 +134,8 @@ class ForecastTimeRoundRobinBatchSampler(Sampler[list[int]]):
         *,
         dry_uncovered_indices: set[int] | None = None,
         uncovered_patch_keep_ratio: float = 1.0,
+        oversample_indices: set[int] | None = None,
+        oversample_factor: int = 1,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
@@ -93,12 +149,19 @@ class ForecastTimeRoundRobinBatchSampler(Sampler[list[int]]):
         self.seed = int(seed)
         if not math.isfinite(uncovered_patch_keep_ratio) or not 0 <= uncovered_patch_keep_ratio <= 1:
             raise ValueError("uncovered_patch_keep_ratio must lie in [0,1]")
+        if oversample_factor < 1:
+            raise ValueError("oversample_factor must be >= 1")
         self.background = set(dry_uncovered_indices or ())
         if not self.background.issubset(flat):
             raise ValueError("Background patch indices must belong to the sampler")
+        self.oversample = set(oversample_indices or ()) - self.background
+        if not self.oversample.issubset(flat):
+            raise ValueError("Oversample patch indices must belong to the sampler")
+        self.oversample_factor = int(oversample_factor)
         self.keep_ratio = float(uncovered_patch_keep_ratio)
         self.background_kept = math.ceil(len(self.background) * self.keep_ratio)
-        self.sample_count = len(flat) - len(self.background) + self.background_kept
+        extra_copies = len(self.oversample) * (self.oversample_factor - 1)
+        self.sample_count = len(flat) - len(self.background) + self.background_kept + extra_copies
         if self.sample_count == 0:
             raise ValueError("Background downsampling removed every training sample")
         self.epoch = 0
@@ -113,17 +176,23 @@ class ForecastTimeRoundRobinBatchSampler(Sampler[list[int]]):
         rng = random.Random(self.seed + self.epoch * 1009)
         kept_background = (set(rng.sample(sorted(self.background), self.background_kept))
                            if self.keep_ratio < 1 else self.background)
-        queues: dict[str, deque[int]] = {}
+        queues: dict[str, deque[tuple[int, int]]] = {}
         for forecast_time, indices in self.patches_by_time.items():
-            shuffled = [i for i in indices if i not in self.background or i in kept_background]
-            if not shuffled:
+            slots: list[tuple[int, int]] = []
+            for i in indices:
+                if i in self.background and i not in kept_background:
+                    continue
+                copies = self.oversample_factor if i in self.oversample else 1
+                for copy_id in range(copies):
+                    slots.append((i, copy_id))
+            if not slots:
                 continue
-            rng.shuffle(shuffled)
-            queues[forecast_time] = deque(shuffled)
+            rng.shuffle(slots)
+            queues[forecast_time] = deque(slots)
 
         active = list(queues)
         rng.shuffle(active)
-        emitted: set[int] = set()
+        emitted: set[tuple[int, int]] = set()
         while active:
             batch: list[int] = []
             batch_times: set[str] = set()
@@ -133,11 +202,11 @@ class ForecastTimeRoundRobinBatchSampler(Sampler[list[int]]):
                 if forecast_time in batch_times:
                     deferred.append(forecast_time)
                     continue
-                index = queues[forecast_time].popleft()
-                if index in emitted:
-                    raise RuntimeError(f"Patch {index} was sampled twice in Epoch {self.epoch}")
-                emitted.add(index)
-                batch.append(index)
+                slot = queues[forecast_time].popleft()
+                if slot in emitted:
+                    raise RuntimeError(f"Patch slot {slot} was sampled twice in Epoch {self.epoch}")
+                emitted.add(slot)
+                batch.append(slot[0])
                 batch_times.add(forecast_time)
                 if queues[forecast_time]:
                     deferred.append(forecast_time)
@@ -146,11 +215,11 @@ class ForecastTimeRoundRobinBatchSampler(Sampler[list[int]]):
 
             while active and len(batch) < self.batch_size:
                 forecast_time = active.pop()
-                index = queues[forecast_time].popleft()
-                if index in emitted:
-                    raise RuntimeError(f"Patch {index} was sampled twice in Epoch {self.epoch}")
-                emitted.add(index)
-                batch.append(index)
+                slot = queues[forecast_time].popleft()
+                if slot in emitted:
+                    raise RuntimeError(f"Patch slot {slot} was sampled twice in Epoch {self.epoch}")
+                emitted.add(slot)
+                batch.append(slot[0])
                 if queues[forecast_time]:
                     active.insert(0, forecast_time)
             if batch:

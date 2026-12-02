@@ -16,6 +16,7 @@ def plot_surface_leads(
     output: str | Path,
     title: str = "GPM surface precipitation",
     rain_gate_mode: str = "hard",
+    rain_gate_ramp_width: float = 0.15,
 ) -> list[Path]:
     import matplotlib
     matplotlib.use("Agg")
@@ -28,7 +29,9 @@ def plot_surface_leads(
 
     for lead in range(3):
         threshold = thresholds[lead, 0][zone]
-        prediction = gate_rain_numpy(probability[lead, 0], ungated_amount[lead, 0], threshold, rain_gate_mode)
+        prediction = gate_rain_numpy(
+            probability[lead, 0], ungated_amount[lead, 0], threshold, rain_gate_mode, rain_gate_ramp_width
+        )
         mask = ~np.asarray(valid[lead, 0], bool)
         truth = np.ma.masked_where(mask, target[lead, 0])
         pred = np.ma.masked_where(mask, prediction)

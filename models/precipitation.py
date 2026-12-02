@@ -23,8 +23,12 @@ class PrecipitationModel(nn.Module):
         self.output_targets = int(config.output_targets)
         self.multi_lead = config.simvpv2_multi_lead
         self.rain_gate_mode = config.rain_gate_mode
+        self.rain_gate_ramp_width = float(config.rain_gate_ramp_width)
         self.patch_blend_mode = config.patch_blend_mode
         self.patch_blend_min_weight = config.patch_blend_min_weight
+        self.patch_blend_coverage_boost = float(config.patch_blend_coverage_boost)
+        self.exceedance_coupled_amount = bool(config.exceedance_coupled_amount)
+        self.exceedance_thresholds = tuple(float(v) for v in config.exceedance_thresholds_mm_h)
         if self.output_targets != self.forecast_leads * self.target_levels:
             raise ValueError("output_targets must equal forecast_leads × target_levels")
 
@@ -35,6 +39,13 @@ class PrecipitationModel(nn.Module):
             nn.Conv2d(decoded_channels, self.output_targets * 3, 1)
             if config.exceedance_head_enabled else None
         )
+        if self.exceedance_coupled_amount:
+            if self.exceedance_head is None:
+                raise ValueError("exceedance_coupled_amount requires exceedance_head_enabled=True")
+            self.exceedance_amount_residual = nn.Conv2d(decoded_channels + 3, self.output_targets, 1)
+            nn.init.normal_(self.exceedance_amount_residual.weight, mean=0.0, std=0.02)
+            nn.init.zeros_(self.exceedance_amount_residual.bias)
+            self.exceedance_residual_scale = nn.Parameter(torch.full((self.output_targets,), -2.2))
         nn.init.zeros_(self.occurrence_head.weight)
         nn.init.constant_(self.occurrence_head.bias, -2.0)
         nn.init.zeros_(self.amount_head.weight)
@@ -58,7 +69,10 @@ class PrecipitationModel(nn.Module):
             with torch.no_grad():
                 self.amount_head.bias.copy_((-transform.mean / transform.std).to(self.amount_head.bias))
                 if self.exceedance_head is not None:
-                    positive = torch.as_tensor(threshold_positive_counts(statistics), dtype=torch.float32)
+                    positive = torch.as_tensor(
+                        threshold_positive_counts(statistics, self.exceedance_thresholds),
+                        dtype=torch.float32,
+                    )
                     valid = torch.as_tensor(statistics["valid_count"], dtype=torch.float32).unsqueeze(-1).clamp_min(1)
                     prior = (positive / valid).clamp(1e-5, 1 - 1e-5)
                     self.exceedance_head.bias.copy_(torch.logit(prior).reshape(-1).to(self.exceedance_head.bias))
@@ -102,29 +116,47 @@ class PrecipitationModel(nn.Module):
             torch.zeros_like(direct, dtype=torch.long),
             torch.where(near, torch.ones_like(direct, dtype=torch.long), torch.full_like(direct, 2, dtype=torch.long)),
         )
-        def project(head: nn.Conv2d) -> torch.Tensor:
-            if decoded.ndim == 4:
-                return head(decoded)
-            batch, leads, channels, height, width = decoded.shape
+        def project(head: nn.Conv2d, source: torch.Tensor = decoded) -> torch.Tensor:
+            if source.ndim == 4:
+                return head(source)
+            batch, leads, channels, height, width = source.shape
             if leads != self.forecast_leads:
                 raise ValueError("Decoded features must have one plane per forecast lead")
-            return F.conv2d(decoded.reshape(batch, leads * channels, height, width),
+            return F.conv2d(source.reshape(batch, leads * channels, height, width),
                             head.weight, head.bias, groups=leads)
 
+        shape = (x.shape[0], self.forecast_leads, self.target_levels, *x.shape[-2:])
         logits, normalized = project(self.occurrence_head), project(self.amount_head)
+        if self.exceedance_head is not None:
+            exceedance = project(self.exceedance_head).reshape(*shape[:3], 3, *shape[-2:])
+            if self.exceedance_coupled_amount:
+                exceed_probs = exceedance.sigmoid()
+                if decoded.ndim == 5:
+                    exceed_feat = exceed_probs.reshape(x.shape[0], self.forecast_leads, 3 * self.target_levels, *x.shape[-2:])
+                    coupled = torch.cat((decoded, exceed_feat), dim=2)
+                else:
+                    exceed_feat = exceed_probs.mean(dim=(1, 2))
+                    coupled = torch.cat((decoded, exceed_feat), dim=1)
+                raw_delta = project(self.exceedance_amount_residual, coupled)
+                strong_gate = exceed_probs.max(dim=3).values.reshape(x.shape[0], self.output_targets, *x.shape[-2:])
+                scale = F.softplus(self.exceedance_residual_scale).view(1, self.output_targets, 1, 1)
+                normalized = normalized + scale * strong_gate * F.softplus(raw_delta)
+        else:
+            exceedance = None
+
         base_log = self.target_transform.decode_layer(normalized)
         amount = torch.expm1(base_log.clamp(0.0, math.log1p(300.0)))
         lookup = self.occurrence_thresholds_by_zone.reshape(self.output_targets, 3)
         threshold = lookup[:, coverage_zone].permute(1, 0, 2, 3).contiguous()
         probability = logits.sigmoid()
-        prediction = gate_rain_torch(probability, amount, threshold, self.rain_gate_mode)
-        shape = (x.shape[0], self.forecast_leads, self.target_levels, *x.shape[-2:])
-        exceedance = (
-            project(self.exceedance_head).reshape(*shape[:3], 3, *shape[-2:])
-            if self.exceedance_head is not None else
-            4.0 * (base_log.reshape(shape).unsqueeze(3)
-                   - torch.log1p(torch.as_tensor(EXCEEDANCE_THRESHOLDS_MM_H, dtype=base_log.dtype, device=base_log.device)).view(1, 1, 1, 3, 1, 1))
+        prediction = gate_rain_torch(
+            probability, amount, threshold, self.rain_gate_mode, self.rain_gate_ramp_width
         )
+        if exceedance is None:
+            thresholds_tensor = torch.as_tensor(
+                self.exceedance_thresholds, dtype=base_log.dtype, device=base_log.device
+            ).view(1, 1, 1, 3, 1, 1)
+            exceedance = 4.0 * (base_log.reshape(shape).unsqueeze(3) - torch.log1p(thresholds_tensor))
         if feature.ndim == 5:
             feature = feature.mean(dim=1)
         return {

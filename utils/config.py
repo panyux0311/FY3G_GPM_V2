@@ -41,10 +41,19 @@ class ModelConfig:
     simvpv2_mlp_ratio: float = 4.0
     simvpv2_drop_path: float = 0.0
     simvpv2_multi_lead: bool = False
+    simvpv2_use_groupnorm: bool = False
+    simvpv2_physics_features: bool = False
+    simvpv2_flow_skip: bool = False
+    simvpv2_flow_max_displacement: float = 16.0
+    simvpv2_lead_embedding: bool = False
     exceedance_head_enabled: bool = False
+    exceedance_coupled_amount: bool = False
+    exceedance_thresholds_mm_h: list[float] = field(default_factory=lambda: [5.0, 10.0, 20.0])
     rain_gate_mode: str = "hard"
+    rain_gate_ramp_width: float = 0.15
     patch_blend_mode: str = "uniform"
     patch_blend_min_weight: float = 0.05
+    patch_blend_coverage_boost: float = 1.5
 
 
 @dataclass
@@ -108,6 +117,40 @@ class TrainConfig:
     validation_far_max_by_zone: list[float] | None = None
     primary_selection_domain: str = "macro_all"
     uncovered_patch_keep_ratio: float = 1.0
+    # V5 streamlined 4-term loss (with Masked MS-SSIM) & training/eval upgrades
+    loss_version: str = "v4"
+    v5_occ_weight: float = 1.0
+    v5_focal_share: float = 0.70
+    v5_reg_weight: float = 1.0
+    v5_reg_huber_beta: float = 0.50
+    v5_reg_asym_boost: float = 0.60
+    v5_reg_asym_threshold_mm_h: float = 2.0
+    v5_reg_dry_drift_weight: float = 0.02
+    v5_ssim_weight: float = 0.45
+    v5_ssim_max_mm_h: float = 50.0
+    v5_ssim_window: int = 7
+    v5_strong_weight: float = 0.30
+    v5_strong_fss_share: float = 0.3333333333
+    lr_schedule_unit: str = "epoch"
+    ema_warmup: bool = False
+    weight_decay_exclude_norm_bias: bool = False
+    augment_enabled: bool = False
+    augment_geo_jitter: float = 0.03
+    augment_reflectivity_noise_std: float = 0.05
+    augment_reflectivity_scale_jitter: float = 0.04
+    augment_cutout_prob: float = 0.20
+    augment_shift_max_px: int = 3
+    sampler_mode: str = "legacy"
+    sampler_low_coverage_threshold: float = 0.02
+    sampler_low_rain_threshold: float = 1.0
+    sampler_heavy_rain_threshold: float = 2.0
+    sampler_heavy_rain_oversample: int = 1
+    selection_score_mode: str = "csi"
+    selection_composite_weights: list[float] = field(default_factory=lambda: [0.40, 0.35, 0.25])
+    eval_single_pass: bool = False
+    eval_num_workers: int = 0
+    eval_use_amp: bool = False
+    compact_inference_checkpoints: bool = False
 
 
 @dataclass
@@ -151,12 +194,28 @@ class ProjectConfig:
             raise ValueError("strong-rain auxiliary branch remains disabled")
         if self.model.simvpv2_multi_lead and self.model.architecture != "simvpv2":
             raise ValueError("simvpv2_multi_lead requires architecture=simvpv2")
-        if self.model.rain_gate_mode not in ("hard", "expected_log"):
-            raise ValueError("rain_gate_mode must be hard or expected_log")
-        if self.model.patch_blend_mode not in ("uniform", "hann"):
-            raise ValueError("patch_blend_mode must be uniform or hann")
+        if self.model.simvpv2_flow_skip and not self.model.simvpv2_multi_lead:
+            raise ValueError("simvpv2_flow_skip requires simvpv2_multi_lead=true")
+        if not isfinite(self.model.simvpv2_flow_max_displacement) or self.model.simvpv2_flow_max_displacement <= 0:
+            raise ValueError("simvpv2_flow_max_displacement must be finite and positive")
+        if self.model.exceedance_coupled_amount and not self.model.exceedance_head_enabled:
+            raise ValueError("exceedance_coupled_amount requires exceedance_head_enabled=true")
+        if (
+            len(self.model.exceedance_thresholds_mm_h) != 3
+            or any(not isfinite(v) or v <= 0 for v in self.model.exceedance_thresholds_mm_h)
+            or not (self.model.exceedance_thresholds_mm_h[0] < self.model.exceedance_thresholds_mm_h[1] < self.model.exceedance_thresholds_mm_h[2])
+        ):
+            raise ValueError("exceedance_thresholds_mm_h must contain three strictly increasing positive thresholds")
+        if self.model.rain_gate_mode not in ("hard", "expected_log", "threshold_anchored"):
+            raise ValueError("rain_gate_mode must be hard, expected_log, or threshold_anchored")
+        if not isfinite(self.model.rain_gate_ramp_width) or not 0 < self.model.rain_gate_ramp_width <= 1:
+            raise ValueError("rain_gate_ramp_width must lie in (0, 1]")
+        if self.model.patch_blend_mode not in ("uniform", "hann", "hann_coverage"):
+            raise ValueError("patch_blend_mode must be uniform, hann, or hann_coverage")
         if not 0 < self.model.patch_blend_min_weight <= 1:
             raise ValueError("patch_blend_min_weight must be in (0,1]")
+        if not isfinite(self.model.patch_blend_coverage_boost) or self.model.patch_blend_coverage_boost < 0:
+            raise ValueError("patch_blend_coverage_boost must be finite and nonnegative")
         if len(self.train.zone_loss_weights) != 3 or any(not isfinite(v) or v < 0 for v in self.train.zone_loss_weights) or not any(self.train.zone_loss_weights):
             raise ValueError("zone_loss_weights must contain three finite nonnegative weights, with at least one positive")
         if not isfinite(self.train.expected_amount_weight) or self.train.expected_amount_weight < 0:
@@ -192,6 +251,30 @@ class ProjectConfig:
             raise ValueError("Unsupported save_best_by_metrics entry")
         if len(set(self.train.save_best_by_metrics)) != len(self.train.save_best_by_metrics):
             raise ValueError("Duplicate save_best_by_metrics entry")
+        if self.train.loss_version not in ("v4", "v5"):
+            raise ValueError("loss_version must be v4 or v5")
+        if not 0.0 <= self.train.v5_focal_share <= 1.0:
+            raise ValueError("v5_focal_share must lie in [0, 1]")
+        if not 0.0 <= self.train.v5_strong_fss_share <= 1.0:
+            raise ValueError("v5_strong_fss_share must lie in [0, 1]")
+        if self.train.v5_ssim_window < 3 or self.train.v5_ssim_window % 2 == 0:
+            raise ValueError("v5_ssim_window must be an odd integer >= 3")
+        if self.train.lr_schedule_unit not in ("epoch", "step"):
+            raise ValueError("lr_schedule_unit must be epoch or step")
+        if self.train.sampler_mode not in ("legacy", "stratified_v5"):
+            raise ValueError("sampler_mode must be legacy or stratified_v5")
+        if self.train.sampler_heavy_rain_oversample < 1:
+            raise ValueError("sampler_heavy_rain_oversample must be >= 1")
+        if self.train.selection_score_mode not in ("csi", "composite_v5"):
+            raise ValueError("selection_score_mode must be csi or composite_v5")
+        if (
+            len(self.train.selection_composite_weights) != 3
+            or any(not isfinite(v) or v < 0 for v in self.train.selection_composite_weights)
+            or sum(self.train.selection_composite_weights) <= 0
+        ):
+            raise ValueError("selection_composite_weights must contain three nonnegative finite weights with positive sum")
+        if self.train.eval_num_workers < 0:
+            raise ValueError("eval_num_workers must be nonnegative")
 
 
 def set_nested(config: dict[str, Any], expression: str) -> None:

@@ -10,23 +10,28 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from datasets.gpm_inputs import assemble_model_input
-from metrics.gpm_metrics import selection_summary
+from datasets.gpm_inputs import assemble_model_input, augment_training_batch
+from metrics.gpm_metrics import compute_selection_score, selection_summary
 from utils.config import ProjectConfig
 from utils.progress import should_disable_tqdm
 from .checkpoint import load_checkpoint, save_checkpoint, validate_checkpoint_architecture, validate_checkpoint_dataset, validate_checkpoint_selection
-from .evaluation import evaluate_deduplicated, evaluate_with_fixed_thresholds
+from .evaluation import _resolve_eval_amp, evaluate_deduplicated, evaluate_with_fixed_thresholds
 from .early_stopping import EarlyStopping
 from .gpm_pipeline import PipelineContext
-from .optimization import compute_lr_factor
+from .optimization import compute_lr_factor, compute_step_lr_factor
 from .metrics_file import epoch_metrics, write_metrics
+
+
+_EMA_SKIP_BUFFERS = {"occurrence_thresholds", "occurrence_thresholds_by_zone"}
 
 
 def copy_ema(ema: torch.nn.Module, model: torch.nn.Module, decay: float) -> None:
     with torch.no_grad():
         for target, source in zip(ema.parameters(), model.parameters()):
             target.mul_(decay).add_(source, alpha=1.0 - decay)
-        for target, source in zip(ema.buffers(), model.buffers()):
+        for (name, target), (_, source) in zip(ema.named_buffers(), model.named_buffers()):
+            if name in _EMA_SKIP_BUFFERS:
+                continue
             target.copy_(source)
 
 
@@ -46,6 +51,13 @@ class GPMTrainer:
     def _selection(self, metrics: dict[str, Any]) -> dict[str, Any]:
         return selection_summary(metrics, self.config.train.primary_selection_domain)
 
+    def _selection_score(self, summary: dict[str, Any]) -> float:
+        return compute_selection_score(
+            summary,
+            mode=self.config.train.selection_score_mode,
+            weights=self.config.train.selection_composite_weights,
+        )
+
     def _history_selection(self, record: dict[str, Any]) -> dict[str, Any]:
         if self.config.train.primary_selection_domain == "macro_all":
             return record["validation"]
@@ -56,11 +68,15 @@ class GPMTrainer:
         thresholds = np.full_like(
             np.asarray(metrics["threshold_selection"]["thresholds"], dtype=np.float32), threshold,
         )
+        amp_enabled, amp_dtype = _resolve_eval_amp(self.ctx.device, self.config)
         common = dict(
             mean=self.ctx.mean, std=self.ctx.std, device=self.ctx.device,
             thresholds=thresholds, microbatch_size=self.config.train.microbatch_size,
             criterion=self.ctx.criterion,
             disable_tqdm=should_disable_tqdm(self.config.train.disable_tqdm),
+            num_workers=int(getattr(self.config.train, "eval_num_workers", 0)),
+            amp_enabled=amp_enabled,
+            amp_dtype=amp_dtype,
         )
         val_ema = metrics["fixed_threshold_metrics"]
         val_ema["losses"] = metrics["losses"]
@@ -123,8 +139,11 @@ class GPMTrainer:
         resume_payload = getattr(self.ctx, "resume_payload", None) or {}
 
         # Restore history and best_score if resuming
+        global_step = 0
         if self.ctx.resume_checkpoint is not None:
-            validate_checkpoint_selection(resume_payload, self.config.train.primary_selection_domain)
+            validate_checkpoint_selection(
+                resume_payload, self.config.train.primary_selection_domain, self.config.train.selection_score_mode
+            )
             history = [h for h in (resume_payload.get("history") or []) if h["epoch"] < self.ctx.start_epoch]
             history_file = self.output / "metrics.json"
             if not history and history_file.exists():
@@ -136,7 +155,9 @@ class GPMTrainer:
             if best_ckpt_path.exists():
                 best_payload = load_checkpoint(best_ckpt_path, torch.device("cpu"))
                 validate_checkpoint_architecture(best_payload, self.config.model.architecture, self.config.model)
-                validate_checkpoint_selection(best_payload, self.config.train.primary_selection_domain)
+                validate_checkpoint_selection(
+                    best_payload, self.config.train.primary_selection_domain, self.config.train.selection_score_mode
+                )
                 validate_checkpoint_dataset(best_payload, self.ctx.inputs["manifest_sha256"])
                 if best_payload.get("target_statistics", {}).get("weight_strategy") != self.ctx.targets.get("weight_strategy"):
                     raise ValueError("Best checkpoint intensity weight strategy differs from resume checkpoint")
@@ -144,7 +165,7 @@ class GPMTrainer:
                     raise ValueError("Best checkpoint is newer than the resume checkpoint; resume the latest checkpoint or use a new output directory")
                 if best_payload.get("metrics") is not None:
                     best = best_payload["metrics"]
-                    best_score = float(self._selection(best).get("balanced_score", -math.inf))
+                    best_score = float(self._selection_score(self._selection(best)))
                     best_epoch = int(best_payload["epoch"])
 
             if best is None and self.ctx.resume_payload is not None:
@@ -154,6 +175,7 @@ class GPMTrainer:
                     best = self.ctx.resume_payload["metrics"]
 
             training_state = resume_payload.get("training_state") or {}
+            global_step = int(training_state.get("global_step", 0))
             saved_objectives = training_state.get("best_by_metric", {})
             for name in save_metrics:
                 saved = saved_objectives.get(name)
@@ -165,7 +187,9 @@ class GPMTrainer:
                 objective_payload = load_checkpoint(checkpoint, torch.device("cpu"))
                 validate_checkpoint_dataset(objective_payload, self.ctx.inputs["manifest_sha256"])
                 validate_checkpoint_architecture(objective_payload, self.config.model.architecture, self.config.model)
-                validate_checkpoint_selection(objective_payload, self.config.train.primary_selection_domain)
+                validate_checkpoint_selection(
+                    objective_payload, self.config.train.primary_selection_domain, self.config.train.selection_score_mode
+                )
                 if objective_payload.get("target_statistics", {}).get("weight_strategy") != self.ctx.targets.get("weight_strategy"):
                     raise ValueError(f"Best {name} checkpoint uses a different intensity weight strategy")
                 if int(objective_payload["epoch"]) != int(saved["epoch"]) or int(saved["epoch"]) >= self.ctx.start_epoch:
@@ -181,14 +205,14 @@ class GPMTrainer:
             else:
                 for row in history:
                     if "validation" in row:
-                        stopping.update(self._history_selection(row)["csi"], row["epoch"])
+                        stopping.update(self._selection_score(self._history_selection(row)), row["epoch"])
                 if not history and math.isfinite(best_score):
                     stopping.best_score = best_score
                     stopping.best_epoch = best_epoch
             if not best_epoch and history:
                 best_epoch = max(
                     (h for h in history if "validation" in h),
-                    key=lambda h: self._history_selection(h)["csi"], default={"epoch": 0},
+                    key=lambda h: self._selection_score(self._history_selection(h)), default={"epoch": 0},
                 )["epoch"]
 
         accumulate = max(1, self.config.train.effective_batch_size // self.config.train.microbatch_size)
@@ -209,6 +233,16 @@ class GPMTrainer:
         else:
             amp_dtype = torch.float32
             amp_enabled = False
+
+        scaler = torch.amp.GradScaler(
+            "cuda", enabled=(self.ctx.device.type == "cuda" and amp_enabled and amp_dtype == torch.float16)
+        )
+        updates_per_epoch = max(1, math.ceil(len(self.ctx.train_loader) / accumulate))
+        total_updates = updates_per_epoch * self.config.train.epochs
+        warmup_updates = updates_per_epoch * self.config.train.warmup_epochs
+        if self.ctx.resume_checkpoint is not None and global_step == 0 and self.ctx.start_epoch > 1:
+            global_step = (self.ctx.start_epoch - 1) * updates_per_epoch
+        step_lr_schedule = getattr(self.config.train, "lr_schedule_unit", "epoch") == "step"
 
         epoch_progress = tqdm(
             () if stopping.should_stop else range(self.ctx.start_epoch, self.config.train.epochs + 1),
@@ -231,15 +265,16 @@ class GPMTrainer:
                 self.ctx.train_loader.batch_sampler.set_epoch(epoch)
 
             self.ctx.model.train()
-            factor = compute_lr_factor(
-                epoch,
-                self.config.train.warmup_epochs,
-                self.config.train.epochs,
-                self.config.train.peak_learning_rate,
-                self.config.train.final_learning_rate,
-            )
-            for group in self.ctx.optimizer.param_groups:
-                group["lr"] = self.config.train.peak_learning_rate * factor
+            if not step_lr_schedule:
+                factor = compute_lr_factor(
+                    epoch,
+                    self.config.train.warmup_epochs,
+                    self.config.train.epochs,
+                    self.config.train.peak_learning_rate,
+                    self.config.train.final_learning_rate,
+                )
+                for group in self.ctx.optimizer.param_groups:
+                    group["lr"] = self.config.train.peak_learning_rate * factor
 
             ramp = (
                 0.0
@@ -268,14 +303,20 @@ class GPMTrainer:
                 autocast = torch.autocast(device_type=self.ctx.device.type, dtype=amp_dtype, enabled=amp_enabled)
                 with autocast:
                     inputs = assemble_model_input(moved, self.ctx.mean, self.ctx.std)
+                    y_amount = moved["y_amount"]
+                    y_valid = moved["y_valid"]
+                    if getattr(self.config.train, "augment_enabled", False):
+                        inputs, y_amount, y_valid = augment_training_batch(
+                            inputs, y_amount, y_valid, self.config.train
+                        )
                     outputs = self.ctx.model(inputs)
-                    losses = self.ctx.criterion(outputs, moved["y_amount"], moved["y_valid"])
+                    losses = self.ctx.criterion(outputs, y_amount, y_valid)
                     loss = losses["loss"] / accumulate
 
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"Nonfinite loss at epoch {epoch}, step {step}")
 
-                loss.backward()
+                scaler.scale(loss).backward()
                 total += float(losses["loss"].detach())
                 for key, value in losses.items():
                     if (key == "loss" or key.endswith("_loss")) and value.numel() == 1:
@@ -285,10 +326,27 @@ class GPMTrainer:
                     train_progress.set_postfix(loss=f"{total / steps:.4f}", refresh=False)
 
                 if step % accumulate == 0 or step == len(self.ctx.train_loader):
+                    global_step += 1
+                    if step_lr_schedule:
+                        factor = compute_step_lr_factor(
+                            global_step,
+                            warmup_updates,
+                            total_updates,
+                            self.config.train.peak_learning_rate,
+                            self.config.train.final_learning_rate,
+                        )
+                        for group in self.ctx.optimizer.param_groups:
+                            group["lr"] = self.config.train.peak_learning_rate * factor
+                    if scaler.is_enabled():
+                        scaler.unscale_(self.ctx.optimizer)
                     torch.nn.utils.clip_grad_norm_(self.ctx.model.parameters(), self.config.train.grad_clip, error_if_nonfinite=True)
-                    self.ctx.optimizer.step()
+                    scaler.step(self.ctx.optimizer)
+                    scaler.update()
                     self.ctx.optimizer.zero_grad(set_to_none=True)
-                    copy_ema(self.ctx.ema, self.ctx.model, self.config.train.ema_decay)
+                    ema_decay = self.config.train.ema_decay
+                    if getattr(self.config.train, "ema_warmup", False):
+                        ema_decay = min(ema_decay, (1.0 + global_step) / (10.0 + global_step))
+                    copy_ema(self.ctx.ema, self.ctx.model, ema_decay)
 
             record: dict[str, Any] = {
                 "epoch": epoch,
@@ -319,21 +377,25 @@ class GPMTrainer:
             )
             summary = metrics["summary"]
             selected = self._selection(metrics)
+            selection_score = self._selection_score(selected)
+            selected["selection_score"] = selection_score
             metrics["selection_domain"] = self.config.train.primary_selection_domain
+            metrics["selection_score_mode"] = self.config.train.selection_score_mode
             metrics["selection_summary"] = selected
             record["validation"] = summary
             for name in ("observable_summary", "pooled_summary", "direct_summary"):
                 if name in metrics:
                     record[name] = metrics[name]
             record["selection_domain"] = self.config.train.primary_selection_domain
+            record["selection_score_mode"] = self.config.train.selection_score_mode
             record["selection_summary"] = selected
             record["validation_losses"] = metrics.get("losses", {})
             record["validation_loss"] = record["validation_losses"].get("loss", math.nan)
             record["validation_by_lead_target_zone"] = metrics.get("by_lead_target_zone", [])
             self.ctx.ema.set_occurrence_thresholds_by_zone(metrics["threshold_selection"]["thresholds"])
-            improved = selected["balanced_score"] > best_score
+            improved = math.isfinite(selection_score) and selection_score > best_score
             if improved:
-                best_score = selected["balanced_score"]
+                best_score = selection_score
                 best = metrics
                 best_epoch = epoch
 
@@ -344,14 +406,14 @@ class GPMTrainer:
                     best_by_metric[metric_name] = {"score": float(current_score), "epoch": epoch}
                     objective_improvements.add(metric_name)
 
-            stop = stopping.update(selected["csi"], epoch)
+            stop = stopping.update(selection_score, epoch)
             record["early_stopping"] = stopping.state_dict()
             if diagnostic_epoch:
                 record["diagnostics"] = self._run_diagnostics(metrics)
 
             history.append(record)
             epoch_progress.set_postfix(
-                loss=f"{record['train_loss']:.4f}", csi=f"{selected['csi']:.4f}", refresh=False,
+                loss=f"{record['train_loss']:.4f}", score=f"{selection_score:.4f}", refresh=False,
             )
             self.ctx.logger.info(
                 "Epoch %d/%d train_loss=%.6f lr=%.6g hard_negative_weight=%.6f "
@@ -367,9 +429,11 @@ class GPMTrainer:
                     "Epoch %d/%d rain-rate validation: %s",
                     epoch, self.config.train.epochs, _format_rain_csi(summary, "val_CSI"),
                 )
-            self.ctx.logger.info("Selection domain=%s CSI=%.6f MAE=%.6f %s",
-                                 self.config.train.primary_selection_domain, selected["csi"],
-                                 selected["mae_mm_h"], _format_rain_csi(selected))
+            self.ctx.logger.info(
+                "Selection domain=%s mode=%s score=%.6f CSI=%.6f MAE=%.6f %s",
+                self.config.train.primary_selection_domain, self.config.train.selection_score_mode,
+                selection_score, selected["csi"], selected["mae_mm_h"], _format_rain_csi(selected),
+            )
             for name in ("observable_summary", "pooled_summary"):
                 if name in metrics:
                     value = metrics[name]
@@ -400,8 +464,11 @@ class GPMTrainer:
                 "best_metrics": best, "best_by_metric": best_by_metric,
                 "diagnostic_audit": getattr(self.ctx, "diagnostic_audit", None),
                 "selection_domain": self.config.train.primary_selection_domain,
+                "selection_score_mode": self.config.train.selection_score_mode,
+                "global_step": global_step,
             }
             compact_history = [epoch_metrics(row) for row in history]
+            compact_inf = bool(getattr(self.config.train, "compact_inference_checkpoints", False))
             if epoch % 5 == 0 or epoch == self.config.train.epochs or stop:
                 save_checkpoint(
                     path=self.output / "checkpoints" / f"epoch{epoch}_inference.pt",
@@ -416,6 +483,7 @@ class GPMTrainer:
                     best_score=best_score,
                     history=compact_history,
                     training_state=training_state,
+                    compact=compact_inf,
                 )
             if improved:
                 save_checkpoint(
@@ -431,6 +499,7 @@ class GPMTrainer:
                     best_score=best_score,
                     history=compact_history,
                     training_state=training_state,
+                    compact=compact_inf,
                 )
 
             # Save best checkpoint for each tracked metric
@@ -449,6 +518,7 @@ class GPMTrainer:
                     best_score=best_by_metric[metric_name]["score"],
                     history=compact_history,
                     training_state=training_state,
+                    compact=compact_inf,
                 )
                 self.ctx.logger.info(
                     "Saved best %s checkpoint: epoch=%d score=%.6f",

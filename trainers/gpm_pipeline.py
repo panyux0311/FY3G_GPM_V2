@@ -13,7 +13,12 @@ from torch.utils.data import DataLoader
 
 from datasets.gpm_dataset import FY3G3HDataset
 from datasets.diagnostics import build_diagnostic_subset
-from datasets.samplers import ForecastTimeRoundRobinBatchSampler, build_forecast_time_index, find_dry_uncovered_patches
+from datasets.samplers import (
+    ForecastTimeRoundRobinBatchSampler,
+    build_forecast_time_index,
+    classify_stratified_patches,
+    find_dry_uncovered_patches,
+)
 from losses.gpm_loss import build_loss
 from models import build_model
 from schema import validate_dataset_contract
@@ -45,13 +50,29 @@ def build_dataloader(dataset: FY3G3HDataset, config: ProjectConfig, train: bool)
             prefetch_factor=config.train.prefetch_factor if config.train.num_workers else None,
         )
     groups, _ = build_forecast_time_index(dataset, disable_tqdm=should_disable_tqdm(config.train.disable_tqdm))
-    background = (find_dry_uncovered_patches(dataset, config.train.rain_threshold_mm_h,
-                  disable_tqdm=should_disable_tqdm(config.train.disable_tqdm))
-                  if config.train.uncovered_patch_keep_ratio < 1 else set())
+    disable_tqdm = should_disable_tqdm(config.train.disable_tqdm)
+    oversample: set[int] = set()
+    oversample_factor = 1
+    if getattr(config.train, "sampler_mode", "legacy") == "stratified_v5":
+        background, oversample = classify_stratified_patches(
+            dataset,
+            low_coverage_threshold=config.train.sampler_low_coverage_threshold,
+            low_rain_threshold=config.train.sampler_low_rain_threshold,
+            heavy_rain_threshold=config.train.sampler_heavy_rain_threshold,
+            disable_tqdm=disable_tqdm,
+        )
+        oversample_factor = int(config.train.sampler_heavy_rain_oversample)
+    else:
+        background = (
+            find_dry_uncovered_patches(dataset, config.train.rain_threshold_mm_h, disable_tqdm=disable_tqdm)
+            if config.train.uncovered_patch_keep_ratio < 1 else set()
+        )
     sampler = ForecastTimeRoundRobinBatchSampler(
         groups, config.train.microbatch_size, config.train.seed,
         dry_uncovered_indices=background,
         uncovered_patch_keep_ratio=config.train.uncovered_patch_keep_ratio,
+        oversample_indices=oversample,
+        oversample_factor=oversample_factor,
     )
     return DataLoader(
         dataset,
@@ -125,17 +146,23 @@ class PipelineContext:
 
         # Build optimizer and loss
         self.optimizer = build_optimizer(self.model, config.train)
-        self.criterion = build_loss(self.targets, config.train).to(self.device)
+        self.criterion = build_loss(self.targets, config.train, config.model).to(self.device)
 
         # Datasets and Loaders
         self.train_dataset = FY3G3HDataset(self.root, "train")
         self.val_dataset = FY3G3HDataset(self.root, "val")
         self.train_loader = build_dataloader(self.train_dataset, config, True)
         sampler = self.train_loader.batch_sampler
-        self.logger.info("Training sampler: total=%d dry_uncovered=%d kept_background=%d samples_per_epoch=%d keep_ratio=%.3f",
-                         len(self.train_dataset), len(sampler.background), sampler.background_kept,
-                         sampler.sample_count, sampler.keep_ratio)
-        self.logger.info("Primary selection domain: %s", config.train.primary_selection_domain)
+        self.logger.info(
+            "Training sampler (%s): total=%d background=%d kept_background=%d oversampled=%d (x%d) samples_per_epoch=%d keep_ratio=%.3f",
+            config.train.sampler_mode, len(self.train_dataset), len(sampler.background),
+            sampler.background_kept, len(sampler.oversample), sampler.oversample_factor,
+            sampler.sample_count, sampler.keep_ratio,
+        )
+        self.logger.info(
+            "Primary selection domain: %s (score_mode=%s)",
+            config.train.primary_selection_domain, config.train.selection_score_mode,
+        )
         self.train_diagnostic_dataset = None
         self.diagnostic_audit = None
         if config.train.diagnostics_enabled:
@@ -158,10 +185,16 @@ class PipelineContext:
             payload = load_checkpoint(resume_checkpoint, self.device)
             validate_checkpoint_dataset(payload, dataset_contract["manifest_sha256"])
             validate_checkpoint_architecture(payload, config.model.architecture, config.model)
-            validate_checkpoint_selection(payload, config.train.primary_selection_domain)
+            validate_checkpoint_selection(
+                payload, config.train.primary_selection_domain, config.train.selection_score_mode
+            )
             previous_train = payload.get("config", {}).get("train", {})
             if previous_train.get("uncovered_patch_keep_ratio", 1.0) != config.train.uncovered_patch_keep_ratio:
                 raise ValueError("Checkpoint uncovered_patch_keep_ratio differs from current configuration; start a new experiment")
+            if previous_train.get("sampler_mode", "legacy") != config.train.sampler_mode:
+                raise ValueError("Checkpoint sampler_mode differs from current configuration; start a new experiment")
+            if previous_train.get("loss_version", "v4") != config.train.loss_version:
+                raise ValueError("Checkpoint loss_version differs from current configuration; start a new experiment")
             stored_strategy = payload.get("target_statistics", {}).get("weight_strategy")
             if stored_strategy != self.targets.get("weight_strategy"):
                 raise ValueError("Checkpoint intensity weight strategy differs from current training configuration")

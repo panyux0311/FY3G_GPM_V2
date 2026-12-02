@@ -53,7 +53,7 @@ def main() -> None:
 
     model_input = assemble_model_input(batch, mean, std)
     out = model(model_input)
-    criterion = build_loss(stats, config.train)
+    criterion = build_loss(stats, config.train, config.model)
     loss = criterion(out, batch["y_amount"], batch["y_valid"])["loss"]
 
     result = {

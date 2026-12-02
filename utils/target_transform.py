@@ -16,11 +16,30 @@ def intensity_edges() -> np.ndarray:
     return np.asarray([0.0, 0.1, 0.5, 1, 2, 5, 10, 20, 40, 80, 160, 300.0001], np.float32)
 
 
-def threshold_positive_counts(statistics: dict[str, Any]) -> np.ndarray:
-    return np.asarray(
-        statistics.get("threshold_positive_count", np.zeros((FORECAST_LEADS, TARGET_LEVELS, 3))),
+def threshold_positive_counts(
+    statistics: dict[str, Any],
+    thresholds: tuple[float, ...] | list[float] | None = None,
+) -> np.ndarray:
+    if thresholds is None or tuple(float(t) for t in thresholds) == EXCEEDANCE_THRESHOLDS_MM_H:
+        return np.asarray(
+            statistics.get("threshold_positive_count", np.zeros((FORECAST_LEADS, TARGET_LEVELS, 3))),
+            dtype=np.int64,
+        )
+    requested = [float(t) for t in thresholds]
+    if "group_count" in statistics and "intensity_edges_mm_h" in statistics:
+        counts = np.asarray(statistics["group_count"], dtype=np.int64)
+        edges = np.asarray(statistics["intensity_edges_mm_h"], dtype=np.float64)
+        if counts.ndim == 3 and counts.shape[-1] == len(edges) - 1:
+            derived = []
+            for threshold in requested:
+                bins = edges[:-1] >= threshold - 1e-6
+                derived.append(counts[..., bins].sum(axis=-1))
+            return np.stack(derived, axis=-1).astype(np.int64)
+    fallback = np.asarray(
+        statistics.get("threshold_positive_count", np.zeros((FORECAST_LEADS, TARGET_LEVELS, len(requested)))),
         dtype=np.int64,
     )
+    return fallback
 
 
 class StrongRainTargetTransform(nn.Module):

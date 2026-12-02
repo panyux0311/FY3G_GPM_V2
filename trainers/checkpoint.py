@@ -25,6 +25,8 @@ def save_checkpoint(
     best_score: float | None = None,
     history: list[dict[str, Any]] | None = None,
     training_state: dict[str, Any] | None = None,
+    *,
+    compact: bool = False,
 ) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -38,8 +40,6 @@ def save_checkpoint(
         "checkpoint_kind": "inference",
         "epoch": epoch,
         "model_state": model.state_dict(),
-        "ema_state": ema.state_dict(),
-        "optimizer_state": optimizer.state_dict(),
         "config": config.to_dict() if hasattr(config, "to_dict") else config,
         "input_statistics": inputs,
         "target_statistics": targets,
@@ -50,6 +50,9 @@ def save_checkpoint(
         "history": history,
         "training_state": training_state,
     }
+    if not compact:
+        payload["ema_state"] = ema.state_dict()
+        payload["optimizer_state"] = optimizer.state_dict()
     torch.save(payload, path)
 
 
@@ -80,15 +83,31 @@ def validate_checkpoint_architecture(payload: dict[str, Any], architecture: str,
         raise ValueError(f"Checkpoint architecture {saved!r} does not match configured {architecture!r}")
     if model_config is not None:
         stored = payload.get("config", {}).get("model", {})
-        for name, default in (("simvpv2_multi_lead", False), ("exceedance_head_enabled", False),
-                              ("rain_gate_mode", "hard"), ("patch_blend_mode", "uniform"),
-                              ("patch_blend_min_weight", 0.05)):
+        for name, default in (
+            ("simvpv2_multi_lead", False),
+            ("simvpv2_use_groupnorm", False),
+            ("simvpv2_physics_features", False),
+            ("simvpv2_flow_skip", False),
+            ("simvpv2_flow_max_displacement", 16.0),
+            ("simvpv2_lead_embedding", False),
+            ("exceedance_head_enabled", False),
+            ("exceedance_coupled_amount", False),
+            ("exceedance_thresholds_mm_h", [5.0, 10.0, 20.0]),
+            ("rain_gate_mode", "hard"),
+            ("rain_gate_ramp_width", 0.15),
+            ("patch_blend_mode", "uniform"),
+            ("patch_blend_min_weight", 0.05),
+            ("patch_blend_coverage_boost", 1.5),
+        ):
             if stored.get(name, default) != getattr(model_config, name):
                 raise ValueError(f"Checkpoint model.{name} differs from configuration; use its original config or train a new model")
 
 
-def validate_checkpoint_selection(payload: dict[str, Any], domain: str) -> None:
+def validate_checkpoint_selection(payload: dict[str, Any], domain: str, score_mode: str = "csi") -> None:
     saved = payload.get("config", {}).get("train", {}).get("primary_selection_domain", "macro_all")
     state = payload.get("training_state") or {}
     if saved != domain or state.get("selection_domain", saved) != domain:
         raise ValueError("Checkpoint primary_selection_domain differs; start a new experiment instead of mixing selection scores")
+    saved_mode = payload.get("config", {}).get("train", {}).get("selection_score_mode", "csi")
+    if saved_mode != score_mode or state.get("selection_score_mode", saved_mode) != score_mode:
+        raise ValueError("Checkpoint selection_score_mode differs; start a new experiment instead of mixing selection scores")

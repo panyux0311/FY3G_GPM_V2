@@ -15,11 +15,11 @@ sys.path.insert(0, str(ROOT))
 
 from datasets.gpm_dataset import FY3G3HDataset
 from datasets.diagnostics import ForecastTimeSubset
-from metrics.gpm_metrics import selection_summary
+from metrics.gpm_metrics import compute_selection_score, selection_summary
 from models import build_model
 from schema import validate_dataset_contract
 from trainers.checkpoint import load_checkpoint, validate_checkpoint_architecture, validate_checkpoint_dataset
-from trainers.evaluation import evaluate_with_fixed_thresholds, for_each_deduplicated_grid
+from trainers.evaluation import _resolve_eval_amp, evaluate_with_fixed_thresholds, for_each_deduplicated_grid
 from utils.config import load_config
 from utils.reporting import create_result_archive, select_strong_cases
 from visualization.gpm import plot_surface_leads
@@ -67,6 +67,7 @@ def main() -> None:
 
     # 1. Test split evaluation with FIXED thresholds (no search, no test data leakage)
     test_dataset = FY3G3HDataset(data_root, "test")
+    amp_enabled, amp_dtype = _resolve_eval_amp(device, config)
     test_metrics = evaluate_with_fixed_thresholds(
         model=model,
         dataset=test_dataset,
@@ -75,9 +76,19 @@ def main() -> None:
         device=device,
         thresholds=thresholds,
         microbatch_size=config.train.microbatch_size,
+        num_workers=int(getattr(config.train, "eval_num_workers", 0)),
+        amp_enabled=amp_enabled,
+        amp_dtype=amp_dtype,
+    )
+    selected = selection_summary(test_metrics, config.train.primary_selection_domain)
+    selected["selection_score"] = compute_selection_score(
+        selected,
+        mode=config.train.selection_score_mode,
+        weights=config.train.selection_composite_weights,
     )
     test_metrics["selection_domain"] = config.train.primary_selection_domain
-    test_metrics["selection_summary"] = selection_summary(test_metrics, config.train.primary_selection_domain)
+    test_metrics["selection_score_mode"] = config.train.selection_score_mode
+    test_metrics["selection_summary"] = selected
     metrics_file = output_dir / "test_evaluation.json"
     metrics_file.write_text(json.dumps(test_metrics, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"Test evaluation saved: {metrics_file}")
@@ -97,6 +108,7 @@ def main() -> None:
                 target=target, probability=probability, ungated_amount=amount,
                 valid=valid, zone=zone, thresholds=thresholds, output=sub_dir,
                 title=f"Case {idx} ({time_str})", rain_gate_mode=model.rain_gate_mode,
+                rain_gate_ramp_width=getattr(model, "rain_gate_ramp_width", 0.15),
             )
 
         # Use the same weighted stitching as validation and test metrics.
