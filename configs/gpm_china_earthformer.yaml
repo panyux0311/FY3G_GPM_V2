@@ -1,0 +1,116 @@
+config:
+  name: gpm_china_earthformer
+
+data:
+  region_name: china
+  region_lat: [15.0, 55.0]
+  region_lon: [72.0, 136.0]
+  dataset_root: /lixj/pyx/dataset/FY3G_after
+  dataset_version: fy3ggpm_surface_3h_l1only_0p1_v3
+  grid_degrees: 0.1
+  input_levels_km: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+  patch_size: 64
+
+model:
+  architecture: earthformer
+  input_channels: 43
+  input_steps: 3
+  forecast_leads: 3
+  target_levels: 1
+  output_targets: 3
+  distillation_channels: 48
+  base_width: 64
+  strong_branch_enabled: false
+  simvpv2_multi_lead: true
+  simvpv2_physics_features: true
+  simvpv2_drop_path: 0.25
+  exceedance_head_enabled: true
+  exceedance_coupled_amount: true
+  exceedance_thresholds_mm_h: [2.0, 5.0, 10.0]
+  rain_gate_mode: threshold_anchored
+  rain_gate_ramp_width: 0.15
+  patch_blend_mode: hann_coverage
+  patch_blend_min_weight: 0.05
+  patch_blend_coverage_boost: 1.5
+
+train:
+  experiment_group: gpm_china_earthformer
+  seed: 14
+  epochs: 15
+  warmup_epochs: 3
+  lr_schedule_unit: step
+  effective_batch_size: 64
+  microbatch_size: 64
+  num_workers: 4
+  prefetch_factor: 2
+  peak_learning_rate: 0.0001
+  final_learning_rate: 0.000005
+  weight_decay: 0.015
+  weight_decay_exclude_norm_bias: true
+  grad_clip: 1.0
+  rain_threshold_mm_h: 0.1
+  # Streamlined 4-term V5 loss with moderated heavy-rain amplification
+  loss_version: v5
+  positive_weight_cap: 6.0
+  v5_occ_weight: 1.0
+  v5_focal_share: 0.70
+  v5_reg_weight: 1.0
+  v5_reg_huber_beta: 0.50
+  v5_reg_asym_boost: 0.30
+  v5_reg_asym_threshold_mm_h: 2.0
+  v5_reg_dry_drift_weight: 0.02
+  v5_ssim_weight: 0.45
+  v5_ssim_max_mm_h: 50.0
+  v5_ssim_window: 7
+  v5_strong_weight: 0.20
+  v5_strong_fss_share: 0.3333333333
+  exceedance_threshold_weights: [0.40, 0.35, 0.25]
+  exceedance_positive_weighting: true
+  exceedance_positive_weight_cap: 10.0
+  lead_weights: [0.85, 1.0, 1.15]
+  zone_loss_weights: [1.0, 0.7, 0.05]
+  hard_negative_weight: 0.0
+  # Longer EMA window (~0.6-1.0 epoch) with warmup
+  ema_decay: 0.9985
+  ema_warmup: true
+  device: cuda
+  amp_dtype: bfloat16
+  # Stronger physics-safe online training augmentation
+  augment_enabled: true
+  augment_geo_jitter: 0.08
+  augment_reflectivity_noise_std: 0.10
+  augment_reflectivity_scale_jitter: 0.08
+  augment_cutout_prob: 0.40
+  augment_shift_max_px: 5
+  # Stratified sampler: keep 0.25 background downsampling, disable 2x epoch duplication
+  # (Alternative ablation: sampler_heavy_rain_threshold: 5.0 with sampler_heavy_rain_oversample: 2)
+  sampler_mode: stratified_v5
+  uncovered_patch_keep_ratio: 0.25
+  sampler_low_coverage_threshold: 0.02
+  sampler_low_rain_threshold: 1.0
+  sampler_heavy_rain_threshold: 2.0
+  sampler_heavy_rain_oversample: 1
+  # Validation, composite model selection, and single-pass fast eval
+  validation_far_max: 0.90
+  validation_far_max_by_zone: [0.75, 0.70, 0.55]
+  primary_selection_domain: observable
+  selection_score_mode: composite_v5
+  selection_composite_weights: [0.40, 0.35, 0.25]
+  eval_single_pass: true
+  eval_num_workers: 2
+  eval_use_amp: true
+  compact_inference_checkpoints: true
+  threshold_min: 0.05
+  threshold_max: 0.99
+  threshold_step: 0.01
+  early_stopping_enabled: true
+  early_stopping_patience: 8
+  early_stopping_min_delta: 0.0005
+  diagnostics_enabled: true
+  diagnostics_train_forecast_times: 8
+  diagnostics_every_epochs: 5
+  diagnostics_probability_threshold: 0.5
+  diagnostics_compare_raw_ema: true
+  intensity_weight_strategy: sqrt_inverse_frequency_v1
+  save_best_by_metrics: ["csi_0.1", "csi_2", "csi_5"]
+  output_dir: outputs/gpm_china_earthformer

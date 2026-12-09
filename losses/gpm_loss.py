@@ -287,6 +287,7 @@ class V5PrecipitationLoss(nn.Module):
         flow_tv_weight: float = 0.0,
         flow_mag_weight: float = 0.0,
         flow_norm_scale: float | tuple[float, ...] = 16.0,
+        freq_weight: float = 0.0,
     ) -> None:
         super().__init__()
         self.transform = StrongRainTargetTransform(statistics, enabled=True)
@@ -340,6 +341,7 @@ class V5PrecipitationLoss(nn.Module):
         self.ssim_window = int(ssim_window)
         self.strong_weight = float(strong_weight)
         self.strong_fss_share = float(strong_fss_share)
+        self.freq_weight = float(freq_weight)
         self.flow_tv_weight = float(flow_tv_weight)
         self.flow_mag_weight = float(flow_mag_weight)
         if isinstance(flow_norm_scale, (tuple, list)):
@@ -616,7 +618,16 @@ class V5PrecipitationLoss(nn.Module):
             + self.strong_weight * strong_loss
             + flow_reg
         )
+        metrics = {}
+        if self.freq_weight > 0:
+            pred_amp = torch.fft.rfft2(amount_log * valid, norm="ortho").abs()
+            target_amp = torch.fft.rfft2(target.log1p() * valid, norm="ortho").abs()
+            spectral_error = F.smooth_l1_loss(pred_amp.log1p(), target_amp.log1p(), beta=0.25, reduction="none")
+            freq_loss = (spectral_error.mean((0, 2, 3)) * self.channel_weight).mean()
+            total = total + self.freq_weight * freq_loss
+            metrics["freq_loss"] = freq_loss.detach()
         return {
+            **metrics,
             "loss": total,
             "occurrence_loss": occ_loss,
             "amount_loss": reg_loss,
@@ -680,6 +691,7 @@ def build_loss(
             exceedance_positive_weight_cap=config.exceedance_positive_weight_cap,
             lead_weights=tuple(config.lead_weights),
             zone_loss_weights=tuple(config.zone_loss_weights),
+            freq_weight=float(getattr(config, "v5_freq_weight", 0.0)),
             flow_tv_weight=float(getattr(config, "v5_flow_tv_weight", 0.0)),
             flow_mag_weight=float(getattr(config, "v5_flow_mag_weight", 0.0)),
             flow_norm_scale=flow_scale,

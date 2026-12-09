@@ -10,23 +10,34 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from schema import ARRAY_NAMES
+from schema import ARRAY_NAMES, PATCH_SIZE
+from utils.region import RegionBox
 from .storage import shard_selections
 
 
 class FY3G3HDataset(Dataset):
     """Loads NPY shards with LRU caching for array slices and metadata."""
 
-    def __init__(self, root: str | Path, split: str, cache_size: int = 2) -> None:
+    def __init__(self, root: str | Path, split: str, cache_size: int = 2, region: RegionBox | None = None) -> None:
         self.split = split
         self.selections = shard_selections(root, split)
         self.shards = [selection.path for selection in self.selections]
         self.index: list[tuple[int, int]] = []
-        for shard_index, selection in enumerate(self.selections):
-            self.index.extend((shard_index, int(local)) for local in selection.rows)
         self.cache_size = cache_size
         self.cache: OrderedDict[int, dict[str, np.ndarray]] = OrderedDict()
         self.metadata_cache: OrderedDict[int, list[dict[str, Any]]] = OrderedDict()
+
+        self.region = region
+        for shard_index, selection in enumerate(self.selections):
+            if region is None or region.is_full:
+                self.index.extend((shard_index, int(local)) for local in selection.rows)
+                continue
+            with (selection.path / "metadata.jsonl").open(encoding="utf-8") as stream:
+                metadata = [json.loads(line) for line in stream]
+            for local in selection.rows:
+                meta = metadata[local]
+                if region.patch_intersects(int(meta["grid_row"]), int(meta["grid_column"])):
+                    self.index.append((shard_index, int(local)))
 
     def __len__(self) -> int:
         return len(self.index)
@@ -61,6 +72,10 @@ class FY3G3HDataset(Dataset):
         shard_index, local = self.index[index]
         values = self._load(shard_index)
         sample = {name: torch.from_numpy(np.asarray(array[local]).copy()) for name, array in values.items()}
+        if self.region is not None and not self.region.is_full:
+            meta = self.metadata(index)
+            mask = self.region.patch_mask(int(meta["grid_row"]), int(meta["grid_column"]), PATCH_SIZE)
+            sample["y_valid"].mul_(torch.from_numpy(mask))
         sample["_sample_index"] = torch.tensor(index, dtype=torch.int64)
         return sample
 

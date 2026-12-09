@@ -139,6 +139,40 @@ class GatedSpatialBlock(nn.Module):
         return x + self.drop_path(self.layer_scale_2 * self.mlp(self.norm2(x)))
 
 
+class SpectralAPBlock(nn.Module):
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        hidden = max(1, channels // 4)
+        self.amplitude = nn.Sequential(nn.Conv2d(channels, hidden, 1), nn.GELU(), nn.Conv2d(hidden, channels, 1))
+        self.phase = nn.Sequential(nn.Conv2d(2 * channels, hidden, 1), nn.GELU(), nn.Conv2d(hidden, channels, 1))
+        self.spectral_scale = nn.Parameter(torch.zeros(channels, 1, 1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        with torch.autocast(x.device.type, enabled=False):
+            spec = torch.fft.rfft2(x.float(), norm="ortho")
+            amp = (spec.real.square() + spec.imag.square() + 1e-6).sqrt()
+            cos_p, sin_p = spec.real / amp, spec.imag / amp
+            refined = amp * (1 + self.amplitude(amp).tanh())
+            angle = 0.1 * self.phase(torch.cat((cos_p, sin_p), dim=1)).tanh()
+            cos_d, sin_d = angle.cos(), angle.sin()
+            rotated = torch.complex(cos_p * cos_d - sin_p * sin_d, sin_p * cos_d + cos_p * sin_d)
+            detail = torch.fft.irfft2(refined * rotated, s=x.shape[-2:], norm="ortho")
+            return (x.float() + self.spectral_scale * detail).to(x.dtype)
+
+
+class DualUpsample2x(nn.Module):
+    def __init__(self, channels: int, use_groupnorm: bool = True) -> None:
+        super().__init__()
+        self.detail = nn.Sequential(nn.Conv2d(channels, 4 * channels, 3, padding=1), nn.PixelShuffle(2))
+        self.gate = nn.Conv2d(2 * channels, channels, 1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        detail = self.detail(x)
+        smooth = F.interpolate(x, scale_factor=2, mode="bicubic", align_corners=False)
+        gate = self.gate(torch.cat((detail, smooth), dim=1)).sigmoid()
+        return gate * detail + (1 - gate) * smooth
+
+
 class SpatialBlock(nn.Sequential):
     def __init__(
         self,
@@ -248,6 +282,16 @@ class SimVPv2(PrecipitationModel):
         )
         self.decoder_dropout = nn.Dropout2d(self.skip_dropout_p) if self.skip_dropout_p > 0 else nn.Identity()
         self.upsample = list(reversed(downsample))
+        self.spectral_ap = SpectralAPBlock(temporal) if config.simvpv2_spectral_ap else None
+        self.dual_upsample = None
+        if config.simvpv2_dual_upsample:
+            self.dual_upsample = nn.ModuleDict({
+                str(i): DualUpsample2x(spatial, self.use_groupnorm) for i, up in enumerate(self.upsample) if up
+            })
+        self.contrast_gate = None
+        if config.simvpv2_contrast_refine:
+            self.contrast_gate = nn.Conv2d(spatial, spatial, 1)
+            self.contrast_scale = nn.Parameter(torch.full((spatial, 1, 1), 0.1))
 
     def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
         expected = (self.input_steps, self.input_channels, PATCH_SIZE, PATCH_SIZE)
@@ -281,7 +325,10 @@ class SimVPv2(PrecipitationModel):
 
         latent_shape = encoded.shape[1:]
         stacked = encoded.reshape(batch, steps * latent_shape[0], *latent_shape[1:])
-        translated = self.temporal_out(self.temporal_blocks(self.temporal_in(stacked)))
+        latent = self.temporal_blocks(self.temporal_in(stacked))
+        if self.spectral_ap is not None:
+            latent = self.spectral_ap(latent)
+        translated = self.temporal_out(latent)
         features = translated.reshape(batch, self.forecast_leads, *latent_shape)
         feature = features if self.multi_lead else features[:, -1]
 
@@ -303,7 +350,10 @@ class SimVPv2(PrecipitationModel):
         mid_merge_stage = len(self.decoder) - 3 if skip_mid is not None else -1
         for stage, layer in enumerate(self.decoder):
             if self.upsample[stage]:
-                decoded = F.interpolate(decoded, scale_factor=2, mode="bilinear", align_corners=False)
+                if self.dual_upsample is not None:
+                    decoded = self.dual_upsample[str(stage)](decoded)
+                else:
+                    decoded = F.interpolate(decoded, scale_factor=2, mode="bilinear", align_corners=False)
             if stage == mid_merge_stage and skip_mid is not None:
                 decoded = self.mid_skip_merge(torch.cat((decoded, skip_mid), dim=1))
             if stage == len(self.decoder) - 1:
@@ -317,6 +367,9 @@ class SimVPv2(PrecipitationModel):
                 planes = planes * (1.0 + self.lead_scale[stage]) + self.lead_shift[stage]
                 decoded = planes.reshape(batch * self.forecast_leads, *decoded.shape[1:])
         decoded = self.decoder_dropout(decoded)
+        if self.contrast_gate is not None:
+            contrast = decoded - F.avg_pool2d(decoded, 3, stride=1, padding=1)
+            decoded = decoded + self.contrast_scale * self.contrast_gate(decoded).sigmoid() * contrast
         if self.multi_lead:
             decoded = decoded.reshape(batch, self.forecast_leads, *decoded.shape[1:])
         outputs = self._forecast_outputs(x, decoded, feature)

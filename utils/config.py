@@ -7,6 +7,8 @@ from typing import Any, Sequence
 
 import yaml
 
+from utils.region import resolve_region
+
 from schema import DATASET_VERSION, FORECAST_LEADS, GRID_DEGREES, INPUT_CHANNELS, INPUT_LEVELS_KM, INPUT_STEPS, PATCH_SIZE, TARGET_LEVELS
 
 
@@ -17,6 +19,9 @@ class DataConsumerConfig:
     grid_degrees: float = GRID_DEGREES
     input_levels_km: list[int] = field(default_factory=lambda: list(INPUT_LEVELS_KM))
     patch_size: int = PATCH_SIZE
+    region_name: str = "full"
+    region_lat: list[float] | None = None
+    region_lon: list[float] | None = None
 
 
 @dataclass
@@ -34,6 +39,15 @@ class ModelConfig:
     strong_correction_log_cap: float = 1.3862943611198906
     parameter_min: int = 30_000_000
     parameter_max: int = 40_000_000
+    alphapre_hidden: int = 64
+    alphapre_blocks: int = 4
+    exprecast_hidden: int = 64
+    exprecast_blocks: int = 4
+    earthformer_hidden: int = 64
+    earthformer_dim: int = 192
+    earthformer_depth: int = 4
+    predformer_dim: int = 192
+    predformer_depth: int = 6
     simvpv2_hidden_spatial: int = 32
     simvpv2_hidden_temporal: int = 128
     simvpv2_spatial_layers: int = 4
@@ -47,6 +61,9 @@ class ModelConfig:
     simvpv2_flow_max_displacement: float = 16.0
     simvpv2_flow_max_displacement_by_lead: list[float] | None = None
     simvpv2_skip_dropout: float = 0.0
+    simvpv2_spectral_ap: bool = False
+    simvpv2_dual_upsample: bool = False
+    simvpv2_contrast_refine: bool = False
     simvpv2_lead_embedding: bool = False
     exceedance_head_enabled: bool = False
     exceedance_coupled_amount: bool = False
@@ -135,6 +152,7 @@ class TrainConfig:
     v5_ssim_window: int = 7
     v5_strong_weight: float = 0.30
     v5_strong_fss_share: float = 0.3333333333
+    v5_freq_weight: float = 0.0
     v5_flow_tv_weight: float = 0.0
     v5_flow_mag_weight: float = 0.0
     lr_schedule_unit: str = "epoch"
@@ -176,14 +194,21 @@ class ProjectConfig:
         return asdict(self)
 
     def validate(self) -> None:
+        resolve_region(self.data)
         if self.data.dataset_version != DATASET_VERSION:
             raise ValueError(f"dataset_version must be {DATASET_VERSION}")
         if self.data.grid_degrees != GRID_DEGREES or self.data.patch_size != PATCH_SIZE:
             raise ValueError(f"dataset grid_degrees and patch_size must be {GRID_DEGREES} and {PATCH_SIZE}")
         if self.data.input_levels_km != list(INPUT_LEVELS_KM):
             raise ValueError("input_levels_km must be exactly [2,3,4,5,6,7,8,9,10,11]")
-        if self.model.architecture not in ("unet_standard", "simvpv2"):
-            raise ValueError("model.architecture must be unet_standard or simvpv2")
+        if self.model.architecture not in ("unet_standard", "simvpv2", "alphapre", "exprecast", "earthformer", "predformer"):
+            raise ValueError(f"Unsupported model architecture {self.model.architecture!r}")
+        for name, value in vars(self.model).items():
+            if self.model.architecture in ("alphapre", "exprecast", "earthformer", "predformer") and name.startswith(self.model.architecture + "_"):
+                if type(value) is not int or value < 1:
+                    raise ValueError(f"{name} must be a positive integer")
+                if name.endswith("_dim") and value % 4:
+                    raise ValueError(f"{name} must be divisible by four attention heads")
         if self.model.architecture == "simvpv2":
             if self.model.simvpv2_hidden_spatial <= 0 or self.model.simvpv2_hidden_temporal <= 0:
                 raise ValueError("SimVPv2 hidden widths must be positive")
@@ -204,8 +229,8 @@ class ProjectConfig:
             raise ValueError("model contract must be [3,43] -> [3,1,64,64]")
         if self.model.strong_branch_enabled:
             raise ValueError("strong-rain auxiliary branch remains disabled")
-        if self.model.simvpv2_multi_lead and self.model.architecture != "simvpv2":
-            raise ValueError("simvpv2_multi_lead requires architecture=simvpv2")
+        if self.model.simvpv2_multi_lead and self.model.architecture == "unet_standard":
+            raise ValueError("unet_standard does not support simvpv2_multi_lead")
         if self.model.simvpv2_flow_skip and not self.model.simvpv2_multi_lead:
             raise ValueError("simvpv2_flow_skip requires simvpv2_multi_lead=true")
         if not isfinite(self.model.simvpv2_flow_max_displacement) or self.model.simvpv2_flow_max_displacement <= 0:
@@ -281,6 +306,8 @@ class ProjectConfig:
             raise ValueError("v5_strong_fss_share must lie in [0, 1]")
         if self.train.v5_ssim_window < 3 or self.train.v5_ssim_window % 2 == 0:
             raise ValueError("v5_ssim_window must be an odd integer >= 3")
+        if not isfinite(self.train.v5_freq_weight) or self.train.v5_freq_weight < 0:
+            raise ValueError("v5_freq_weight must be finite and nonnegative")
         if not isfinite(self.train.v5_flow_tv_weight) or self.train.v5_flow_tv_weight < 0:
             raise ValueError("v5_flow_tv_weight must be finite and nonnegative")
         if not isfinite(self.train.v5_flow_mag_weight) or self.train.v5_flow_mag_weight < 0:

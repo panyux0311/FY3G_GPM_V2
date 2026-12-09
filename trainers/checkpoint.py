@@ -50,6 +50,10 @@ def save_checkpoint(
         "history": history,
         "training_state": training_state,
     }
+    data = payload["config"].get("data", {}) if isinstance(payload["config"], dict) else {}
+    region = {key: data[key] for key in ("region_name", "region_lat", "region_lon") if key in data}
+    if region:
+        payload["region"] = region
     if not compact:
         payload["ema_state"] = ema.state_dict()
         payload["optimizer_state"] = optimizer.state_dict()
@@ -83,7 +87,14 @@ def validate_checkpoint_architecture(payload: dict[str, Any], architecture: str,
         raise ValueError(f"Checkpoint architecture {saved!r} does not match configured {architecture!r}")
     if model_config is not None:
         stored = payload.get("config", {}).get("model", {})
+        if architecture in ("alphapre", "exprecast", "earthformer", "predformer"):
+            for name, field in model_config.__dataclass_fields__.items():
+                if name.startswith(architecture + "_") and stored.get(name, field.default) != getattr(model_config, name):
+                    raise ValueError(f"Checkpoint model.{name} differs from configuration")
         for name, default in (
+            ("simvpv2_spectral_ap", False),
+            ("simvpv2_dual_upsample", False),
+            ("simvpv2_contrast_refine", False),
             ("simvpv2_multi_lead", False),
             ("simvpv2_use_groupnorm", False),
             ("simvpv2_physics_features", False),

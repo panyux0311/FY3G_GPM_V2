@@ -20,6 +20,7 @@ from models import build_model
 from schema import validate_dataset_contract
 from trainers.checkpoint import load_checkpoint, validate_checkpoint_architecture, validate_checkpoint_dataset
 from trainers.evaluation import _resolve_eval_amp, evaluate_with_fixed_thresholds, for_each_deduplicated_grid
+from utils.region import resolve_region
 from utils.config import load_config
 from utils.reporting import create_result_archive, select_strong_cases
 from visualization.gpm import plot_surface_leads
@@ -66,7 +67,7 @@ def main() -> None:
     std = torch.tensor(payload["input_statistics"]["std"], device=device, dtype=torch.float32).clamp_min(1e-6)
 
     # 1. Test split evaluation with FIXED thresholds (no search, no test data leakage)
-    test_dataset = FY3G3HDataset(data_root, "test")
+    test_dataset = FY3G3HDataset(data_root, "test", region=resolve_region(config.data))
     amp_enabled, amp_dtype = _resolve_eval_amp(device, config)
     test_metrics = evaluate_with_fixed_thresholds(
         model=model,
@@ -107,7 +108,7 @@ def main() -> None:
             plot_surface_leads(
                 target=target, probability=probability, ungated_amount=amount,
                 valid=valid, zone=zone, thresholds=thresholds, output=sub_dir,
-                title=f"Case {idx} ({time_str})", rain_gate_mode=model.rain_gate_mode,
+                region=test_dataset.region, title=f"Case {idx} ({time_str})", rain_gate_mode=model.rain_gate_mode,
                 rain_gate_ramp_width=getattr(model, "rain_gate_ramp_width", 0.15),
             )
 
@@ -115,7 +116,7 @@ def main() -> None:
         for_each_deduplicated_grid(
             model, ForecastTimeSubset(test_dataset, case["indices"]), mean, std,
             device, config.train.microbatch_size, render,
-            progress_desc=f"Case {idx}/{len(cases)}",
+            region=test_dataset.region, progress_desc=f"Case {idx}/{len(cases)}",
         )
     test_dataset.close()
 

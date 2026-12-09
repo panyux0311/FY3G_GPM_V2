@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import numpy as np
+from utils.region import RegionBox
 from utils.rain_gate import gate_rain_numpy
 
 
@@ -17,6 +18,7 @@ def plot_surface_leads(
     title: str = "GPM surface precipitation",
     rain_gate_mode: str = "hard",
     rain_gate_ramp_width: float = 0.15,
+    region: RegionBox | None = None,
 ) -> list[Path]:
     import matplotlib
     matplotlib.use("Agg")
@@ -26,6 +28,15 @@ def plot_surface_leads(
     output.mkdir(parents=True, exist_ok=True)
     thresholds = np.asarray(thresholds).reshape(3, 1, 3)
     paths = []
+
+    extent = (60, 150, 0, 60)
+    if region is not None and not region.is_full:
+        r0, r1, c0, c1 = region.grid_bounds(grid_shape=zone.shape)
+        area = (..., slice(r0, r1), slice(c0, c1))
+        target, probability, ungated_amount, valid, zone = (
+            array[area] for array in (target, probability, ungated_amount, valid, zone)
+        )
+        extent = region.extent
 
     for lead in range(3):
         threshold = thresholds[lead, 0][zone]
@@ -48,7 +59,7 @@ def plot_surface_leads(
             ("turbo", "turbo", "magma"),
             (vmax, vmax, errmax),
         ):
-            image = axis.imshow(value, origin="lower", extent=(60, 150, 0, 60), cmap=cmap, vmin=0, vmax=limit)
+            image = axis.imshow(value, origin="lower", extent=extent, cmap=cmap, vmin=0, vmax=limit)
             axis.set(title=label, xlabel="longitude (°E)", ylabel="latitude (°N)")
             fig.colorbar(image, ax=axis, shrink=0.82)
         fig.suptitle(f"{title}: +{lead+1} h")

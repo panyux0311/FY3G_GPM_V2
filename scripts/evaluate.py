@@ -19,6 +19,7 @@ from metrics.gpm_metrics import compute_selection_score, selection_summary
 from schema import validate_dataset_contract
 from trainers.checkpoint import load_checkpoint, validate_checkpoint_architecture, validate_checkpoint_dataset
 from trainers.evaluation import _resolve_eval_amp, evaluate_with_fixed_thresholds, tune_zone_thresholds
+from utils.region import resolve_region
 from utils.config import load_config
 
 
@@ -64,7 +65,7 @@ def main() -> None:
     mean = torch.tensor(payload["input_statistics"]["mean"], device=device, dtype=torch.float32)
     std = torch.tensor(payload["input_statistics"]["std"], device=device, dtype=torch.float32).clamp_min(1e-6)
 
-    dataset = FY3G3HDataset(data_root, args.split)
+    dataset = FY3G3HDataset(data_root, args.split, region=resolve_region(config.data))
 
     amp_enabled, amp_dtype = _resolve_eval_amp(device, config)
     if args.tune_thresholds:

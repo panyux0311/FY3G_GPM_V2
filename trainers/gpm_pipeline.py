@@ -22,6 +22,7 @@ from datasets.samplers import (
 from losses.gpm_loss import build_loss
 from models import build_model
 from schema import validate_dataset_contract
+from utils.region import resolve_region
 from utils.config import ProjectConfig
 from utils.intensity_weights import derive_intensity_weights
 from utils.logging import setup_logger
@@ -151,8 +152,8 @@ class PipelineContext:
         self.criterion = build_loss(self.targets, config.train, config.model).to(self.device)
 
         # Datasets and Loaders
-        self.train_dataset = FY3G3HDataset(self.root, "train")
-        self.val_dataset = FY3G3HDataset(self.root, "val")
+        self.train_dataset = FY3G3HDataset(self.root, "train", region=resolve_region(config.data))
+        self.val_dataset = FY3G3HDataset(self.root, "val", region=self.train_dataset.region)
         self.train_loader = build_dataloader(self.train_dataset, config, True)
         sampler = self.train_loader.batch_sampler
         self.logger.info(

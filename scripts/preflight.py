@@ -18,6 +18,7 @@ from losses.gpm_loss import build_loss
 from utils.intensity_weights import derive_intensity_weights
 from models import build_model
 from schema import validate_dataset_contract
+from utils.region import resolve_region
 from utils.config import load_config
 
 
@@ -42,7 +43,7 @@ def main() -> None:
     if config.train.intensity_weight_strategy == "sqrt_inverse_frequency_v1":
         stats = derive_intensity_weights(stats)
 
-    dataset = FY3G3HDataset(root, "train")
+    dataset = FY3G3HDataset(root, "train", region=resolve_region(config.data))
     batch = torch.utils.data.default_collate([dataset[0]])
 
     model = build_model(config.model).cpu()

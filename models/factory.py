@@ -5,6 +5,10 @@ from torch import nn
 
 from utils.config import ModelConfig
 
+from .AlphaPre import AlphaPre
+from .ExPreCast import ExPreCast
+from .Earthformer import Earthformer
+from .PredFormer import PredFormer
 from .SimVPv2 import SimVPv2
 from .UNetStandard import UNetStandard
 
@@ -23,6 +27,13 @@ def build_model(config: ModelConfig) -> nn.Module:
         if not config.parameter_min <= count <= config.parameter_max:
             raise RuntimeError(f"U-Net parameter count {count:,} outside [{config.parameter_min:,}, {config.parameter_max:,}]")
         return model
-    if config.architecture == "simvpv2":
-        return SimVPv2(config)
+    models = {
+        "simvpv2": SimVPv2,
+        "alphapre": AlphaPre,
+        "exprecast": ExPreCast,
+        "earthformer": Earthformer,
+        "predformer": PredFormer,
+    }
+    if config.architecture in models:
+        return models[config.architecture](config)
     raise ValueError(f"Unsupported architecture: {config.architecture}")

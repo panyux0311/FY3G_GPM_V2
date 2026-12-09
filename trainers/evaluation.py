@@ -17,6 +17,7 @@ from metrics.gpm_metrics import GridMetrics
 from metrics.thresholds import ZoneThresholdSearch
 from schema import FORECAST_LEADS, GRID_SHAPE, PATCH_SIZE, TARGET_LEVELS
 from utils.config import ProjectConfig
+from utils.region import RegionBox, resolve_region
 from utils.progress import should_disable_tqdm
 
 
@@ -51,6 +52,7 @@ def for_each_deduplicated_grid(
     batch_size: int,
     callback: Callable[[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray], None],
     *,
+    region: RegionBox | None = None,
     progress_desc: str | None = None,
     disable_tqdm: bool = False,
     criterion: torch.nn.Module | None = None,
@@ -60,6 +62,9 @@ def for_each_deduplicated_grid(
 ) -> dict[str, float]:
     """Average overlapping patch predictions before emitting one complete time-grid."""
     model.eval()
+    if region is None:
+        region = getattr(dataset, "region", None)
+    region_mask = region.grid_mask(GRID_SHAPE) if region and not region.is_full else None
     current = None
     state: dict[str, np.ndarray] | None = None
     loss_totals: dict[str, float] = {}
@@ -96,6 +101,8 @@ def for_each_deduplicated_grid(
             prob = np.divide(value["prob"], value["pred_weight"], out=np.zeros_like(value["prob"]), where=has_pred)
             amount = np.divide(value["amount"], value["pred_weight"], out=np.zeros_like(value["amount"]), where=has_pred)
         target = np.divide(value["target"], value["target_count"], out=np.zeros_like(value["target"]), where=valid)
+        if region_mask is not None:
+            valid &= region_mask
         callback(prob.astype(np.float32), amount.astype(np.float32), target.astype(np.float32), valid, value["zone"])
 
     loader = DataLoader(
@@ -202,7 +209,7 @@ def tune_zone_thresholds(
             losses = for_each_deduplicated_grid(
                 model, dataset, mean, std, device, config.train.microbatch_size,
                 cache_and_search,
-                progress_desc="Validation (single pass)", disable_tqdm=tqdm_disabled,
+                region=resolve_region(config.data), progress_desc="Validation (single pass)", disable_tqdm=tqdm_disabled,
                 criterion=criterion, num_workers=eval_workers,
                 amp_enabled=amp_enabled, amp_dtype=amp_dtype,
             )
@@ -227,7 +234,7 @@ def tune_zone_thresholds(
         for_each_deduplicated_grid(
             model, dataset, mean, std, device, config.train.microbatch_size,
             lambda p, a, t, v, z: search.update(p, t, v, z),
-            progress_desc="Validation thresholds", disable_tqdm=tqdm_disabled,
+            region=resolve_region(config.data), progress_desc="Validation thresholds", disable_tqdm=tqdm_disabled,
             num_workers=eval_workers, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
         )
         selection = search.best()
@@ -253,7 +260,7 @@ def tune_zone_thresholds(
         losses = for_each_deduplicated_grid(
             model, dataset, mean, std, device, config.train.microbatch_size,
             update_metrics,
-            progress_desc="Validation metrics", disable_tqdm=tqdm_disabled, criterion=criterion,
+            region=resolve_region(config.data), progress_desc="Validation metrics", disable_tqdm=tqdm_disabled, criterion=criterion,
             num_workers=eval_workers, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
         )
 
@@ -280,6 +287,7 @@ def evaluate_with_fixed_thresholds(
     microbatch_size: int = 64,
     *,
     criterion: torch.nn.Module | None = None,
+    region: RegionBox | None = None,
     progress_desc: str | None = None,
     disable_tqdm: bool = False,
     num_workers: int = 0,
@@ -296,7 +304,7 @@ def evaluate_with_fixed_thresholds(
     losses = for_each_deduplicated_grid(
         model, dataset, mean, std, device, microbatch_size,
         lambda p, a, t, v, z: metrics.update(p, a, t, v, z),
-        progress_desc=progress_desc, disable_tqdm=disable_tqdm, criterion=criterion,
+        region=region, progress_desc=progress_desc, disable_tqdm=disable_tqdm, criterion=criterion,
         num_workers=num_workers, amp_enabled=amp_enabled, amp_dtype=amp_dtype,
     )
     result = metrics.finish()
