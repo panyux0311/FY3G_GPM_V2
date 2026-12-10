@@ -61,3 +61,30 @@ class ComparisonModelsTest(unittest.TestCase):
                     loss.backward()
                     self.assertTrue(x.grad.isfinite().all())
                     self.assertGreater(x.grad.abs().sum().item(), 0.)
+
+    def test_training_mode_multibatch_with_drop_path(self):
+        from models.SimVPv2 import DropPath
+
+        drop = DropPath(0.25).train()
+        for shape in ((4, 4, 32), (4, 3, 16, 32), (4, 3, 8, 8, 32)):
+            tensor = torch.ones(shape)
+            out = drop(tensor)
+            self.assertEqual(out.shape, shape)
+
+        threads = torch.get_num_threads()
+        self.addCleanup(torch.set_num_threads, threads)
+        torch.set_num_threads(2)
+        for name in NAMES:
+            with self.subTest(name=name):
+                cfg = load_config(CONFIGS / f"gpm_china_{name}.yaml")
+                if name != "alphapre":
+                    self.assertGreater(cfg.model.simvpv2_drop_path, 0.0)
+                model = build_model(cfg.model)
+                model.train()
+                x = torch.randn(4, 3, 43, 64, 64, requires_grad=True)
+                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=True):
+                    out = model(x)
+                self.assertEqual(out["prediction"].shape, (4, 3, 1, 64, 64))
+                loss = out["occurrence_logits"].float().mean() + out["amount_log"].float().mean()
+                loss.backward()
+                self.assertTrue(x.grad.isfinite().all())

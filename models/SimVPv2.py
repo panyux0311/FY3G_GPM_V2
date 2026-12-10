@@ -105,7 +105,8 @@ class DropPath(nn.Module):
         if not self.training or self.probability == 0:
             return x
         keep = 1.0 - self.probability
-        mask = torch.rand((x.shape[0], 1, 1, 1), device=x.device) < keep
+        shape = (x.shape[0],) + (1,) * (x.ndim - 1)
+        mask = torch.rand(shape, device=x.device) < keep
         return x * mask.to(x.dtype) / keep
 
 
@@ -168,7 +169,7 @@ class DualUpsample2x(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         detail = self.detail(x)
-        smooth = F.interpolate(x, scale_factor=2, mode="bicubic", align_corners=False)
+        smooth = F.interpolate(x.float(), scale_factor=2, mode="bicubic", align_corners=False).to(x.dtype)
         gate = self.gate(torch.cat((detail, smooth), dim=1)).sigmoid()
         return gate * detail + (1 - gate) * smooth
 
